@@ -10,7 +10,7 @@ pub mod player;
 #[cfg(unix)]
 pub mod sandbox;
 #[cfg(not(unix))]
-#[path = "../../win_stubs/media_sandbox.rs"]
+#[path = "../../platform/windows/media_sandbox.rs"]
 pub mod sandbox;
 pub mod sound;
 pub mod strip;

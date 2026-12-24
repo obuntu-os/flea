@@ -15,7 +15,7 @@ mod controls;
 #[cfg(unix)]
 pub(crate) mod dirwake;
 #[cfg(not(unix))]
-#[path = "win_stubs/dirwake.rs"]
+#[path = "platform/windows/dirwake.rs"]
 pub(crate) mod dirwake;
 pub mod driver_notice;
 pub mod dual;

@@ -20,7 +20,7 @@ pub mod frames;
 #[cfg(unix)]
 mod portal;
 #[cfg(not(unix))]
-#[path = "../win_stubs/portal.rs"]
+#[path = "../platform/windows/portal.rs"]
 mod portal;
 #[cfg(test)]
 mod regression_tests;

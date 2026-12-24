@@ -21,7 +21,7 @@ mod hold;
 #[cfg(unix)]
 pub mod jail;
 #[cfg(not(unix))]
-#[path = "../../win_stubs/ql_jail.rs"]
+#[path = "../../platform/windows/ql_jail.rs"]
 pub mod jail;
 mod lifetime;
 pub mod look;

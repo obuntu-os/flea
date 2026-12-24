@@ -6,12 +6,12 @@ pub mod client;
 #[cfg(unix)]
 pub mod connect;
 #[cfg(not(unix))]
-#[path = "../win_stubs/ipc_connect.rs"]
+#[path = "../platform/windows/ipc_connect.rs"]
 pub mod connect;
 #[cfg(unix)]
 pub mod endpoint;
 #[cfg(not(unix))]
-#[path = "../win_stubs/ipc_endpoint.rs"]
+#[path = "../platform/windows/ipc_endpoint.rs"]
 pub mod endpoint;
 pub mod registry;
 pub mod wire;

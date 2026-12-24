@@ -5,7 +5,7 @@ mod paging;
 #[cfg(unix)]
 pub mod pdf_jail;
 #[cfg(not(unix))]
-#[path = "../../win_stubs/pdf_jail.rs"]
+#[path = "../../platform/windows/pdf_jail.rs"]
 pub mod pdf_jail;
 mod pdf_selection;
 pub mod poppler;

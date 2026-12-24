@@ -2,7 +2,7 @@
 #[cfg(unix)]
 mod directory;
 #[cfg(not(unix))]
-#[path = "win_stubs/custom_icons_directory.rs"]
+#[path = "platform/windows/custom_icons_directory.rs"]
 mod directory;
 #[cfg(unix)]
 mod directory_fd;

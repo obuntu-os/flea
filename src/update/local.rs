@@ -5,7 +5,7 @@ pub mod version;
 #[path = "workdir.rs"]
 pub mod workdir;
 #[cfg(not(unix))]
-#[path = "../win_stubs/update_workdir.rs"]
+#[path = "../platform/windows/update_workdir.rs"]
 pub mod workdir;
 
 use crate::oflags::{O_NOFOLLOW, O_NONBLOCK};

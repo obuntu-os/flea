@@ -2,14 +2,14 @@
 #[cfg(unix)]
 mod process;
 #[cfg(not(unix))]
-#[path = "win_stubs/plugin_runtime_process.rs"]
+#[path = "platform/windows/plugin_runtime_process.rs"]
 mod process;
 pub mod protocol;
 mod session;
 #[cfg(unix)]
 mod stop;
 #[cfg(not(unix))]
-#[path = "win_stubs/plugin_runtime_stop.rs"]
+#[path = "platform/windows/plugin_runtime_stop.rs"]
 mod stop;
 pub use session::{Config, Reply, Runtime};
 

@@ -24,7 +24,7 @@ pub(crate) mod transfers;
 #[cfg(unix)]
 mod worker;
 #[cfg(not(unix))]
-#[path = "win_stubs/backend_worker.rs"]
+#[path = "platform/windows/backend_worker.rs"]
 mod worker;
 mod writes;
 

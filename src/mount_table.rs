@@ -190,6 +190,6 @@ pub fn resolve_for_mount(
 #[path = "mount_table_watch.rs"]
 mod watch;
 #[cfg(not(unix))]
-#[path = "win_stubs/mount_table_watch.rs"]
+#[path = "platform/windows/mount_table_watch.rs"]
 mod watch;
 pub use watch::{inotify_reliable, MountWatch};
