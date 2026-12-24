@@ -242,7 +242,7 @@ impl Shell {
                 let now = host.pane.now();
                 host.nav.changed(&host.pane, &path, now);
                 self.arm_watch(side, window, cx);
-                return true;
+                return false;
             }
             BackendEvent::Located(located) => {
                 if self.retry_located(side, &located, window, cx) {

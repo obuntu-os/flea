@@ -18,6 +18,7 @@ fn font_preview_facts_share_drag_copy_select_all_and_escape() {
                     caption: px(12.),
                 },
                 crate::row::marks::Mark::File.svg(),
+                cx,
             );
             view.set_catalog(Arc::new(crate::test_catalogs::english()), cx);
             view.set_subject(name, 128, cx);

@@ -65,11 +65,15 @@ impl Shell {
                 }
             }
             Event::Changed { path } => {
+                if !host.columns.as_ref().is_some_and(|c| c.area.visible) {
+                    return false;
+                }
                 with_area(host, |columns, pane, _| {
-                    if columns.area.visible {
-                        columns.area.changed(path, &pane.lens);
-                    }
+                    columns.area.changed(path, &pane.lens);
                 });
+                flush(host, &self.locale);
+                self.arm_columns(window, cx);
+                return false;
             }
             Event::Drained | Event::Failed(_) => {
                 if let Some(columns) = &mut host.columns {
