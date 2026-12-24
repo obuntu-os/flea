@@ -2,6 +2,9 @@
 //! Speaks Flea's exact JSON-lines wire protocol to the real GPU-accelerated GPUI `flea-gui.exe`
 //! (zero separate UI — 100% real `crates/flea-gui` on top of D3D11 + DirectWrite!).
 
+#[path = "platform/windows/fast_fs.rs"]
+mod fast_fs;
+
 use flea::json::escape;
 use flea::jsondoc::{self, Json};
 use flea::ui_logic_plugin_settings::{
@@ -50,10 +53,7 @@ use windows_sys::Win32::System::Registry::{
 use windows_sys::Win32::System::Threading::{
     CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE,
 };
-use windows_sys::Win32::UI::Shell::{
-    DragQueryFileW, SHFileOperationW, ShellExecuteW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FO_DELETE,
-    SHFILEOPSTRUCTW,
-};
+use windows_sys::Win32::UI::Shell::{DragQueryFileW, ShellExecuteW};
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOW;
 
 const CF_HDROP: u32 = 15;
@@ -79,10 +79,6 @@ const DIRSIZE_MAX_MS: u128 = 1500;
 
 fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
-}
-
-fn to_double_null_wide(s: &str) -> Vec<u16> {
-    OsStr::new(s).encode_wide().chain([0, 0]).collect()
 }
 
 /// Converts a Flea POSIX-style path (`/C:/Users/Jordan` or `/`) into a native Windows path.
@@ -137,7 +133,6 @@ fn home_flea_path() -> String {
 #[derive(Clone, Debug)]
 struct RowEntry {
     name: String,
-    full_win: PathBuf,
     dir: bool,
     size: u64,
     mtime: i64,
@@ -179,10 +174,8 @@ fn list_windows_drives() -> Vec<RowEntry> {
         if (mask & (1 << i)) != 0 {
             let letter = (b'A' + i as u8) as char;
             let name = format!("{letter}:");
-            let full_win = PathBuf::from(format!("{letter}:\\"));
             out.push(RowEntry {
                 name,
-                full_win,
                 dir: true,
                 size: 0,
                 mtime: 0,
@@ -252,7 +245,6 @@ fn read_dir_entries(flea_path: &str, show_hidden: bool) -> io::Result<Vec<RowEnt
                 let mtime = filetime_to_unix(data.ftLastWriteTime);
                 let (icon, kind) = classify_icon_and_kind(&name, dir);
                 rows.push(RowEntry {
-                    full_win: win_dir.join(&name),
                     name,
                     dir,
                     size,
@@ -299,23 +291,29 @@ fn cmp_name_ci(a: &str, b: &str) -> std::cmp::Ordering {
     a.len().cmp(&b.len())
 }
 
+fn cmp_rows(a: &RowEntry, b: &RowEntry, by: SortBy, desc: bool, dirs_first: bool) -> std::cmp::Ordering {
+    if dirs_first && a.dir != b.dir {
+        return b.dir.cmp(&a.dir);
+    }
+    let ord = match by {
+        SortBy::Name => cmp_name_ci(&a.name, &b.name),
+        SortBy::Size => a.size.cmp(&b.size),
+        SortBy::Mtime => a.mtime.cmp(&b.mtime),
+        SortBy::Kind => a.kind.cmp(b.kind).then_with(|| cmp_name_ci(&a.name, &b.name)),
+    };
+    if desc {
+        ord.reverse()
+    } else {
+        ord
+    }
+}
+
 fn sort_rows(rows: &mut [RowEntry], by: SortBy, desc: bool, dirs_first: bool) {
-    rows.sort_unstable_by(|a, b| {
-        if dirs_first && a.dir != b.dir {
-            return b.dir.cmp(&a.dir);
-        }
-        let ord = match by {
-            SortBy::Name => cmp_name_ci(&a.name, &b.name),
-            SortBy::Size => a.size.cmp(&b.size),
-            SortBy::Mtime => a.mtime.cmp(&b.mtime),
-            SortBy::Kind => a.kind.cmp(b.kind).then_with(|| cmp_name_ci(&a.name, &b.name)),
-        };
-        if desc {
-            ord.reverse()
-        } else {
-            ord
-        }
-    });
+    rows.sort_unstable_by(|a, b| cmp_rows(a, b, by, desc, dirs_first));
+}
+
+fn sort_indices(indices: &mut [usize], rows: &[RowEntry], by: SortBy, desc: bool, dirs_first: bool) {
+    indices.sort_unstable_by(|&ia, &ib| cmp_rows(&rows[ia], &rows[ib], by, desc, dirs_first));
 }
 
 fn encode_row(r: &RowEntry, kinds: &mut Vec<&'static str>) -> String {
@@ -338,9 +336,12 @@ fn encode_row(r: &RowEntry, kinds: &mut Vec<&'static str>) -> String {
     )
 }
 
-fn format_rows_line(start: usize, listing_id: usize, slice: &[RowEntry]) -> String {
+fn format_rows_indexed(start: usize, listing_id: usize, all_rows: &[RowEntry], indices: &[usize]) -> String {
     let mut kinds: Vec<&'static str> = Vec::new();
-    let encoded: Vec<String> = slice.iter().map(|r| encode_row(r, &mut kinds)).collect();
+    let encoded: Vec<String> = indices
+        .iter()
+        .map(|&idx| encode_row(&all_rows[idx], &mut kinds))
+        .collect();
     let kinds_json: Vec<String> = kinds.iter().map(|k| format!("\"{}\"", escape(k))).collect();
     format!(
         r#"{{"t":"rows","start":{start},"listing":{listing_id},"kinds":[{}],"rows":[{}]}}"#,
@@ -655,15 +656,6 @@ fn walk_dir_size_bounded(root: &Path, cancel_token: &AtomicU64, my_gen: u64) -> 
     (total, partial)
 }
 
-fn send_to_recycle_bin(path: &Path) -> bool {
-    let from = to_double_null_wide(&path.to_string_lossy());
-    let mut op: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
-    op.wFunc = FO_DELETE;
-    op.pFrom = from.as_ptr();
-    op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION) as u16;
-    unsafe { SHFileOperationW(&mut op) == 0 }
-}
-
 fn open_with_shell(path: &Path) {
     let w = to_wide(&path.to_string_lossy());
     let op = to_wide("open");
@@ -680,16 +672,7 @@ fn open_with_shell(path: &Path) {
 }
 
 fn copy_recursive(src: &Path, dst: &Path) -> io::Result<()> {
-    if src.is_dir() {
-        fs::create_dir_all(dst)?;
-        for entry in fs::read_dir(src)? {
-            let entry = entry?;
-            copy_recursive(&entry.path(), &dst.join(entry.file_name()))?;
-        }
-    } else {
-        fs::copy(src, dst)?;
-    }
-    Ok(())
+    fast_fs::copy_tree_fast(src, dst)
 }
 
 fn flea_plugins_dir() -> PathBuf {
@@ -945,8 +928,10 @@ impl Drop for DirWatcher {
 
 struct BackendState {
     path: String,
+    win_dir: Option<PathBuf>,
+    last_recent: String,
     all_rows: Vec<RowEntry>,
-    visible_rows: Vec<RowEntry>,
+    visible: Vec<usize>,
     listing_id: usize,
     hidden: bool,
     sort_by: SortBy,
@@ -960,10 +945,14 @@ struct BackendState {
 
 impl BackendState {
     fn new() -> Self {
+        let path = home_flea_path();
+        let win_dir = flea_to_win(&path);
         Self {
-            path: home_flea_path(),
+            path,
+            win_dir,
+            last_recent: String::new(),
             all_rows: Vec::new(),
-            visible_rows: Vec::new(),
+            visible: Vec::new(),
             listing_id: 0,
             hidden: false,
             sort_by: SortBy::Name,
@@ -976,26 +965,44 @@ impl BackendState {
         }
     }
 
+    fn visible_row(&self, idx: usize) -> Option<&RowEntry> {
+        self.visible.get(idx).and_then(|&raw| self.all_rows.get(raw))
+    }
+
+    fn visible_win_path(&self, idx: usize) -> Option<PathBuf> {
+        let row = self.visible_row(idx)?;
+        match &self.win_dir {
+            Some(dir) => Some(dir.join(&row.name)),
+            None => Some(PathBuf::from(format!("{}\\", row.name))),
+        }
+    }
+
     fn watch_current(&mut self, writer: &Arc<Mutex<io::Stdout>>) {
         self.watcher = None;
-        if let Some(win_dir) = flea_to_win(&self.path) {
+        if let Some(win_dir) = self.win_dir.clone() {
             self.watcher = DirWatcher::start(win_dir, self.path.clone(), writer.clone());
         }
     }
 
     fn apply_sort_and_filter(&mut self) {
-        let q = self.filter.to_ascii_lowercase();
-        let mut rows: Vec<RowEntry> = if q.is_empty() {
-            self.all_rows.clone()
+        self.visible.clear();
+        if self.filter.is_empty() {
+            self.visible.extend(0..self.all_rows.len());
         } else {
-            self.all_rows
-                .iter()
-                .filter(|r| r.name.to_ascii_lowercase().contains(&q))
-                .cloned()
-                .collect()
-        };
-        sort_rows(&mut rows, self.sort_by, self.desc, self.dirs_first);
-        self.visible_rows = rows;
+            let q = self.filter.to_ascii_lowercase();
+            for (i, r) in self.all_rows.iter().enumerate() {
+                if r.name.to_ascii_lowercase().contains(&q) {
+                    self.visible.push(i);
+                }
+            }
+        }
+        sort_indices(
+            &mut self.visible,
+            &self.all_rows,
+            self.sort_by,
+            self.desc,
+            self.dirs_first,
+        );
     }
 
     fn emit_listing(
@@ -1006,7 +1013,7 @@ impl BackendState {
         picker_gen: Option<u64>,
     ) {
         self.listing_id += 1;
-        let total = self.visible_rows.len();
+        let total = self.visible.len();
         let mut extra = String::new();
         if let Some(g) = gen_num {
             extra.push_str(&format!(r#","gen":{g}"#));
@@ -1019,7 +1026,7 @@ impl BackendState {
             escape(&self.path)
         );
         let take = first.max(80).min(total);
-        let rows_line = format_rows_line(0, self.listing_id, &self.visible_rows[..take]);
+        let rows_line = format_rows_indexed(0, self.listing_id, &self.all_rows, &self.visible[..take]);
         write_line(writer, &listed);
         write_line(writer, &rows_line);
     }
@@ -1083,13 +1090,23 @@ fn run_backend() -> i32 {
                         let new_path = if normalized.is_empty() { "/".into() } else { normalized };
                         let changed_dir = new_path != state.path || state.watcher.is_none();
                         state.path = new_path;
-                        record_recent_folder(&state.path);
+                        state.win_dir = flea_to_win(&state.path);
+                        let prev_len = state.all_rows.len();
                         state.all_rows = entries;
                         state.filter.clear();
                         state.apply_sort_and_filter();
                         state.emit_listing(&writer, first, gen_num, picker_gen);
+                        if !state.last_recent.eq_ignore_ascii_case(&state.path) {
+                            state.last_recent = state.path.clone();
+                            record_recent_folder(&state.path);
+                        }
                         if changed_dir {
                             state.watch_current(&writer);
+                        }
+                        if prev_len > 2000 && state.all_rows.len() < 512 {
+                            state.all_rows.shrink_to_fit();
+                            state.visible.shrink_to_fit();
+                            flea::heap::give_back();
                         }
                     }
                     Err(err) => {
@@ -1105,13 +1122,13 @@ fn run_backend() -> i32 {
             "window" => {
                 let start = json_u64(&doc, "start").unwrap_or(0) as usize;
                 let count = json_u64(&doc, "count").unwrap_or(100) as usize;
-                let end = start.saturating_add(count).min(state.visible_rows.len());
+                let end = start.saturating_add(count).min(state.visible.len());
                 let slice = if start < end {
-                    &state.visible_rows[start..end]
+                    &state.visible[start..end]
                 } else {
                     &[]
                 };
-                let rows_line = format_rows_line(start, state.listing_id, slice);
+                let rows_line = format_rows_indexed(start, state.listing_id, &state.all_rows, slice);
                 write_line(&writer, &rows_line);
             }
             "sort" => {
@@ -1177,21 +1194,23 @@ fn run_backend() -> i32 {
                 let my_gen = state.dirsize_gen.load(Ordering::Acquire);
                 let mut tasks: Vec<(usize, String, PathBuf)> = Vec::new();
                 for idx in indices {
-                    if let Some(row) = state.visible_rows.get(idx) {
+                    if let Some(row) = state.visible_row(idx) {
                         if row.dir {
-                            let key = row.full_win.to_string_lossy().into_owned();
-                            let cached = state
-                                .dirsize_cache
-                                .lock()
-                                .ok()
-                                .and_then(|c| c.get(&key).copied());
-                            if let Some((bytes, partial)) = cached {
-                                let reply = format!(
-                                    r#"{{"t":"dirsized","listing":{req_listing},"row":{idx},"bytes":{bytes},"partial":{partial},"ms":0.1}}"#
-                                );
-                                write_line(&writer, &reply);
-                            } else {
-                                tasks.push((idx, key, row.full_win.clone()));
+                            if let Some(full_win) = state.visible_win_path(idx) {
+                                let key = full_win.to_string_lossy().into_owned();
+                                let cached = state
+                                    .dirsize_cache
+                                    .lock()
+                                    .ok()
+                                    .and_then(|c| c.get(&key).copied());
+                                if let Some((bytes, partial)) = cached {
+                                    let reply = format!(
+                                        r#"{{"t":"dirsized","listing":{req_listing},"row":{idx},"bytes":{bytes},"partial":{partial},"ms":0.1}}"#
+                                    );
+                                    write_line(&writer, &reply);
+                                } else {
+                                    tasks.push((idx, key, full_win));
+                                }
                             }
                         }
                     }
@@ -1231,8 +1250,8 @@ fn run_backend() -> i32 {
                     for item in arr {
                         if let Json::Num(n) = item {
                             if let Ok(idx) = n.parse::<usize>() {
-                                if let Some(r) = state.visible_rows.get(idx) {
-                                    paths_out.push(format!("\"{}\"", escape(&win_to_flea(&r.full_win))));
+                                if let Some(full_win) = state.visible_win_path(idx) {
+                                    paths_out.push(format!("\"{}\"", escape(&win_to_flea(&full_win))));
                                 }
                             }
                         }
@@ -1295,26 +1314,25 @@ fn run_backend() -> i32 {
                 }
             }
             "delete" => {
+                let mut targets = Vec::new();
                 if let Some(Json::Arr(arr)) = doc.get("rows") {
                     for item in arr {
                         if let Json::Num(n) = item {
                             if let Ok(idx) = n.parse::<usize>() {
-                                if let Some(r) = state.visible_rows.get(idx) {
-                                    let _ = if r.dir {
-                                        fs::remove_dir_all(&r.full_win)
-                                    } else {
-                                        fs::remove_file(&r.full_win)
-                                    };
+                                if let Some(full_win) = state.visible_win_path(idx) {
+                                    targets.push(full_win);
                                 }
                             }
                         }
                     }
                 }
+                fast_fs::delete_paths_fast(&targets);
                 if let Ok(entries) = read_dir_entries(&state.path, state.hidden) {
                     state.all_rows = entries;
                     state.apply_sort_and_filter();
                     state.emit_listing(&writer, 120, None, None);
                 }
+                flea::heap::give_back();
             }
             "emptytrash" => {
                 // SHERB_NOCONFIRMATION (1) | SHERB_NOPROGRESSUI (2) | SHERB_NOSOUND (4)
@@ -1328,9 +1346,9 @@ fn run_backend() -> i32 {
                 let mut entries_cnt = 0usize;
                 let mut names_json = Vec::new();
                 let mut lines_cnt = 0usize;
-                if let Some(r) = state.visible_rows.get(row_idx) {
+                if let (Some(r), Some(full_win)) = (state.visible_row(row_idx), state.visible_win_path(row_idx)) {
                     if r.dir {
-                        if let Ok(sub) = read_dir_entries(&win_to_flea(&r.full_win), state.hidden) {
+                        if let Ok(sub) = read_dir_entries(&win_to_flea(&full_win), state.hidden) {
                             entries_cnt = sub.len();
                             for item in sub.iter().take(24) {
                                 names_json.push(format!(
@@ -1341,7 +1359,7 @@ fn run_backend() -> i32 {
                             }
                         }
                     } else if r.size <= 512 * 1024 {
-                        if let Ok(text) = fs::read_to_string(&r.full_win) {
+                        if let Ok(text) = fs::read_to_string(&full_win) {
                             lines_cnt = text.lines().count();
                         }
                     }
@@ -1397,17 +1415,19 @@ fn run_backend() -> i32 {
                 }
             }
             "trash" => {
+                let mut targets = Vec::new();
                 if let Some(Json::Arr(arr)) = doc.get("rows") {
                     for item in arr {
                         if let Json::Num(n) = item {
                             if let Ok(idx) = n.parse::<usize>() {
-                                if let Some(r) = state.visible_rows.get(idx) {
-                                    send_to_recycle_bin(&r.full_win);
+                                if let Some(full_win) = state.visible_win_path(idx) {
+                                    targets.push(full_win);
                                 }
                             }
                         }
                     }
                 }
+                fast_fs::send_many_to_recycle_bin(&targets);
                 if let Ok(entries) = read_dir_entries(&state.path, state.hidden) {
                     state.all_rows = entries;
                     state.apply_sort_and_filter();
@@ -1418,6 +1438,7 @@ fn run_backend() -> i32 {
                 let op = json_str(&doc, "op").unwrap_or("copy");
                 let dest_dir = json_str(&doc, "dest").and_then(flea_to_win);
                 if let (Some(dest_dir), Some(Json::Arr(srcs))) = (dest_dir, doc.get("sources")) {
+                    let mut moved_to_delete = Vec::new();
                     for s in srcs {
                         if let Some(src_str) = s.as_str() {
                             if let Some(src) = flea_to_win(src_str) {
@@ -1425,16 +1446,19 @@ fn run_backend() -> i32 {
                                     let dst = dest_dir.join(name);
                                     if op == "move" {
                                         if fs::rename(&src, &dst).is_err() {
-                                            if copy_recursive(&src, &dst).is_ok() {
-                                                let _ = if src.is_dir() { fs::remove_dir_all(&src) } else { fs::remove_file(&src) };
+                                            if fast_fs::copy_tree_fast(&src, &dst).is_ok() {
+                                                moved_to_delete.push(src);
                                             }
                                         }
                                     } else {
-                                        let _ = copy_recursive(&src, &dst);
+                                        let _ = fast_fs::copy_tree_fast(&src, &dst);
                                     }
                                 }
                             }
                         }
+                    }
+                    if !moved_to_delete.is_empty() {
+                        fast_fs::delete_paths_fast(&moved_to_delete);
                     }
                 }
                 if let Ok(entries) = read_dir_entries(&state.path, state.hidden) {
@@ -1442,6 +1466,7 @@ fn run_backend() -> i32 {
                     state.apply_sort_and_filter();
                     state.emit_listing(&writer, 120, None, None);
                 }
+                flea::heap::give_back();
             }
             "open" | "activate" => {
                 if let Some(p) = json_str(&doc, "path").and_then(flea_to_win) {

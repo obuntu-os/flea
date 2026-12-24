@@ -1,7 +1,8 @@
 //! Native Windows event-driven directory watcher matching `dirwake`.
-//! Uses Win32 `FindFirstChangeNotificationW` + `WaitForMultipleObjects` + `CreateEventW`
-//! for instant wakeups with immediate cancellation on Drop.
+//! Blocks with `INFINITE` timeout (0% idle CPU) when all watched directories are armed via
+//! `FindFirstChangeNotificationW`, and falls back to exponential backoff only when a watch is missing.
 
+use crate::backoff::Backoff;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
@@ -20,7 +21,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, SetEvent, WaitForMultipleObjects,
+    CreateEventW, SetEvent, WaitForMultipleObjects, INFINITE,
 };
 
 #[derive(Default)]
@@ -115,6 +116,32 @@ pub(crate) fn start_mounts(
     start_inner(name, dirs, tick, move |_| wake(), mounts)
 }
 
+fn arm_watches(
+    unique: &[PathBuf],
+    stop: HANDLE,
+    flags: u32,
+) -> (Vec<HANDLE>, bool) {
+    let mut handles: Vec<HANDLE> = Vec::with_capacity(1 + unique.len().min(32));
+    if !stop.is_null() {
+        handles.push(stop);
+    }
+    let mut all_armed = true;
+    for dir in unique.iter().take(32) {
+        if !dir.is_dir() {
+            all_armed = false;
+            continue;
+        }
+        let wide: Vec<u16> = OsStr::new(dir).encode_wide().chain(Some(0)).collect();
+        let h = unsafe { FindFirstChangeNotificationW(wide.as_ptr(), 0, flags) };
+        if h != INVALID_HANDLE_VALUE && !h.is_null() {
+            handles.push(h);
+        } else {
+            all_armed = false;
+        }
+    }
+    (handles, all_armed)
+}
+
 fn start_inner(
     name: &'static str,
     dirs: Vec<DirWatch>,
@@ -127,10 +154,6 @@ fn start_inner(
     let stop_event = SendHandle::from_handle(stop_raw);
     let stop_bg = stopped.clone();
     let stop_worker = SendHandle::from_handle(stop_raw);
-    let timeout_ms = tick
-        .max(Duration::from_millis(250))
-        .as_millis()
-        .min(u32::MAX as u128 - 1) as u32;
 
     let thread = std::thread::Builder::new()
         .name(name.into())
@@ -141,31 +164,34 @@ fn start_inner(
                 | FILE_NOTIFY_CHANGE_LAST_WRITE
                 | FILE_NOTIFY_CHANGE_ATTRIBUTES;
 
-            // Keep unique existing directories, capped to fit WaitForMultipleObjects (64 max - 1 stop handle).
             let mut unique: Vec<PathBuf> = dirs.into_iter().map(|w| w.dir).collect();
             unique.sort();
             unique.dedup();
-            let mut handles: Vec<HANDLE> = Vec::with_capacity(1 + unique.len().min(32));
-            if !stop_worker.raw().is_null() {
-                handles.push(stop_worker.raw());
-            }
-            for dir in unique.into_iter().take(32) {
-                if !dir.is_dir() {
-                    continue;
-                }
-                let wide: Vec<u16> = OsStr::new(&dir).encode_wide().chain(Some(0)).collect();
-                let h = unsafe { FindFirstChangeNotificationW(wide.as_ptr(), 0, flags) };
-                if h != INVALID_HANDLE_VALUE && !h.is_null() {
-                    handles.push(h);
-                }
-            }
 
             let has_stop = !stop_worker.raw().is_null();
             let first_dir_idx = usize::from(has_stop);
+            let (mut handles, mut all_armed) = arm_watches(&unique, stop_worker.raw(), flags);
+            let mut backoff = Backoff::new(tick.max(Duration::from_millis(500)));
 
             while !stop_bg.load(Ordering::Acquire) {
+                let has_mounts = matches!(mounts, MountEvents::Kernel(_));
+                let wait_ms = if all_armed && !has_mounts {
+                    // Every directory is watched by the kernel: sleep indefinitely at 0% CPU.
+                    INFINITE
+                } else {
+                    backoff
+                        .wait()
+                        .as_millis()
+                        .min(u32::MAX as u128 - 1) as u32
+                };
+
                 let wait = if handles.is_empty() {
-                    std::thread::sleep(Duration::from_millis(timeout_ms as u64));
+                    let sleep_for = if wait_ms == INFINITE {
+                        Duration::from_secs(60)
+                    } else {
+                        Duration::from_millis(wait_ms as u64)
+                    };
+                    std::thread::sleep(sleep_for);
                     WAIT_TIMEOUT
                 } else {
                     unsafe {
@@ -173,7 +199,7 @@ fn start_inner(
                             handles.len() as u32,
                             handles.as_ptr(),
                             0,
-                            timeout_ms,
+                            wait_ms,
                         )
                     }
                 };
@@ -183,20 +209,38 @@ fn start_inner(
                 if has_stop && wait == WAIT_OBJECT_0 {
                     break;
                 }
+
                 let mut event = false;
                 if wait >= WAIT_OBJECT_0 + first_dir_idx as u32
                     && wait < WAIT_OBJECT_0 + handles.len() as u32
                 {
                     let idx = (wait - WAIT_OBJECT_0) as usize;
                     unsafe { FindNextChangeNotification(handles[idx]) };
+                    backoff.reset();
                     event = true;
-                } else if let MountEvents::Kernel(ref mut mw) = mounts {
-                    if mw.changed(0) {
-                        event = true;
+                } else {
+                    // Timeout: retry arming any missing watches and check mount changes.
+                    if !all_armed {
+                        for &h in &handles[first_dir_idx..] {
+                            unsafe { FindCloseChangeNotification(h) };
+                        }
+                        let (next_h, next_armed) = arm_watches(&unique, stop_worker.raw(), flags);
+                        handles = next_h;
+                        all_armed = next_armed;
                     }
+                    if let MountEvents::Kernel(ref mut mw) = mounts {
+                        if mw.changed(0) {
+                            event = true;
+                        }
+                    }
+                    backoff.grow();
                 }
-                if !wake(event) {
-                    break;
+
+                // Only wake the consumer when an actual event happened or a watch is missing.
+                if event || !all_armed {
+                    if !wake(event) {
+                        break;
+                    }
                 }
             }
 
