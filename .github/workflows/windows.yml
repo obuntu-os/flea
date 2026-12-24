@@ -1,0 +1,50 @@
+name: Windows Native Layer (flea.exe + flea-gui.exe)
+
+on:
+  push:
+    branches: [feat/windows-layer, main]
+    paths:
+      - 'crates/flea-windows/**'
+      - 'packaging/windows/**'
+      - 'keys.toml'
+      - 'i18n/en/flea.json'
+      - '.github/workflows/windows.yml'
+  pull_request:
+    paths:
+      - 'crates/flea-windows/**'
+      - 'packaging/windows/**'
+      - '.github/workflows/windows.yml'
+  workflow_dispatch:
+
+jobs:
+  windows-build-and-verify:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build & test crates/flea-windows (flea.exe + flea-gui.exe)
+        shell: pwsh
+        run: .\packaging\windows\build-windows.ps1
+
+      - name: Smoke-test flea.exe CLI, canonical keys.toml & upstream Plugin Protocol v1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          .\dist\windows\flea.exe --version
+          .\dist\windows\flea.exe --list C:\ --json | Out-Null
+          $keys = .\dist\windows\flea.exe keys
+          if (-not ($keys | Select-String "copy")) { throw "Expected canonical keys.toml bindings" }
+          .\dist\windows\flea.exe plugin validate examples\plugins\checksums
+          .\dist\windows\flea.exe plugin add examples\plugins\checksums
+          .\dist\windows\flea.exe plugin enable example.checksums
+          $list = .\dist\windows\flea.exe plugin list --json | ConvertFrom-Json
+          if (-not ($list | Where-Object { $_.id -eq "example.checksums" -and $_.state -eq "enabled" })) {
+            throw "Expected example.checksums enabled in flea plugin list"
+          }
+          .\dist\windows\flea.exe plugin disable example.checksums
+          .\dist\windows\flea.exe plugin remove example.checksums
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flea-windows-x86_64
+          path: dist/windows/**
