@@ -4,6 +4,8 @@
 
 #[path = "platform/windows/fast_fs.rs"]
 mod fast_fs;
+#[path = "platform/windows/recycle_bin.rs"]
+mod recycle_bin;
 
 use flea::json::escape;
 use flea::jsondoc::{self, Json};
@@ -941,6 +943,7 @@ struct BackendState {
     dirsize_gen: Arc<AtomicU64>,
     dirsize_cache: Arc<Mutex<HashMap<String, (u64, bool)>>>,
     watcher: Option<DirWatcher>,
+    recycle_bin: recycle_bin::RecycleBinState,
 }
 
 impl BackendState {
@@ -962,6 +965,7 @@ impl BackendState {
             dirsize_gen: Arc::new(AtomicU64::new(1)),
             dirsize_cache: Arc::new(Mutex::new(HashMap::new())),
             watcher: None,
+            recycle_bin: recycle_bin::RecycleBinState::default(),
         }
     }
 
@@ -1340,6 +1344,10 @@ fn run_backend() -> i32 {
                     SHEmptyRecycleBinW(std::ptr::null_mut(), std::ptr::null(), 7);
                 }
             }
+            "trashbrowse" => {
+                let reply = state.recycle_bin.handle(&doc);
+                write_line(&writer, &reply);
+            }
             "meta" => {
                 let row_idx = json_u64(&doc, "row").unwrap_or(0) as usize;
                 let owner = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
@@ -1474,33 +1482,8 @@ fn run_backend() -> i32 {
                 }
             }
             "plugins" => {
-                let id = json_u64(&doc, "id").unwrap_or(0);
-                let op = json_str(&doc, "op").unwrap_or("list");
-                if op == "list" {
-                    let plugins = discover_flea_plugins();
-                    let line = plugin_wire::listing_line(&PluginListing { id, plugins });
-                    write_line(&writer, &line);
-                } else {
-                    let plugin_id = json_str(&doc, "plugin").unwrap_or("").to_string();
-                    let _ = match op {
-                        "enable" => save_plugin_enabled(&plugin_id, true),
-                        "disable" => save_plugin_enabled(&plugin_id, false),
-                        "remove" => {
-                            let dir = flea_plugins_dir().join(&plugin_id);
-                            let _ = fs::remove_dir_all(&dir);
-                            remove_plugin_state(&plugin_id)
-                        }
-                        _ => Ok(()),
-                    };
-                    let line = plugin_wire::outcome_line(&PluginOutcome {
-                        id,
-                        op: op.to_string(),
-                        plugin: plugin_id,
-                        error: None,
-                        version: "1.0.0".into(),
-                    });
-                    write_line(&writer, &line);
-                }
+                let reply = handle_plugins_doc(&doc);
+                write_line(&writer, &reply);
             }
             "tagstates" => {
                 let id = json_u64(&doc, "id").unwrap_or(0);
@@ -1920,10 +1903,66 @@ fn run_update_cli(check: bool) -> i32 {
     0
 }
 
+fn handle_plugins_doc(doc: &Json) -> String {
+    let id = json_u64(doc, "id").unwrap_or(0);
+    let op = json_str(doc, "op").unwrap_or("list");
+    if op == "list" {
+        let plugins = discover_flea_plugins();
+        plugin_wire::listing_line(&PluginListing { id, plugins })
+    } else {
+        let plugin_id = json_str(doc, "plugin").unwrap_or("").to_string();
+        let _ = match op {
+            "enable" => save_plugin_enabled(&plugin_id, true),
+            "disable" => save_plugin_enabled(&plugin_id, false),
+            "remove" => {
+                let dir = flea_plugins_dir().join(&plugin_id);
+                let _ = fs::remove_dir_all(&dir);
+                remove_plugin_state(&plugin_id)
+            }
+            _ => Ok(()),
+        };
+        plugin_wire::outcome_line(&PluginOutcome {
+            id,
+            op: op.to_string(),
+            plugin: plugin_id,
+            error: None,
+            version: "1.0.0".into(),
+        })
+    }
+}
+
+fn run_plugin_host() -> i32 {
+    let writer = Arc::new(Mutex::new(io::stdout()));
+    let stdin = io::stdin();
+    let reader = BufReader::new(stdin.lock());
+    for raw in reader.lines() {
+        let Ok(line) = raw else { break };
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(doc) = jsondoc::parse(line) else {
+            break;
+        };
+        match json_str(&doc, "c") {
+            Some("plugins") => {
+                let reply = handle_plugins_doc(&doc);
+                write_line(&writer, &reply);
+            }
+            Some("quit") => break,
+            _ => break,
+        }
+    }
+    0
+}
+
 pub fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--backend") {
         std::process::exit(run_backend());
+    }
+    if args.iter().any(|a| a == "--plugin-host") {
+        std::process::exit(run_plugin_host());
     }
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("flea {} (windows-native, GPUI + D3D11, protocol v1)", env!("CARGO_PKG_VERSION"));

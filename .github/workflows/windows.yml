@@ -57,6 +57,7 @@ jobs:
             '{"c":"list","path":"/C:/","first":10}',
             '{"c":"fsinfo"}',
             '{"c":"dirsize","path":"/C:/Users"}',
+            '{"c":"trashbrowse","id":2,"op":"list","start":0,"count":20}',
             '{"c":"plugins","id":1,"op":"list"}',
             '{"c":"quit"}'
           ) -join "`n"
@@ -65,8 +66,14 @@ jobs:
           if (-not ($wireJoined -match '"t":"listed"')) { throw "Missing listed reply from flea --backend" }
           if (-not ($wireJoined -match '"t":"rows"'))   { throw "Missing rows reply from flea --backend" }
           if (-not ($wireJoined -match '"t":"fsinfo"')) { throw "Missing fsinfo reply from flea --backend" }
+          if (-not ($wireJoined -match '"t":"trashbrowse"')) { throw "Missing trashbrowse reply from flea --backend" }
           if (-not ($wireJoined -match '"t":"plugins"')) { throw "Missing plugins reply from flea --backend" }
           Write-Host "Backend wire protocol PASS ($($wireOut.Count) JSON lines)"
+
+          # Verify --plugin-host stays clean and serves plugins list
+          $phOut = '{"c":"plugins","id":1,"op":"list"}' | .\dist\windows\flea.exe --plugin-host
+          if (-not (($phOut -join "`n") -match '"t":"plugins"')) { throw "Missing plugins reply from flea --plugin-host" }
+          Write-Host "Plugin host PASS"
 
           # Verify Plugin Protocol v1 CLI roundtrip
           .\dist\windows\flea.exe plugin validate examples\plugins\checksums

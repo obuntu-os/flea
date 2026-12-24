@@ -12,10 +12,10 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateDirectoryW, CreateFileW, DeleteFileW, FindClose, FindFirstFileExW, FindNextFileW,
-    FindExInfoBasic, FindExSearchNameMatch, GetFileAttributesW, ReadFile, RemoveDirectoryW,
-    SetEndOfFile, SetFileAttributesW, SetFilePointerEx, WriteFile, CREATE_ALWAYS,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+    CopyFileExW, CreateDirectoryW, CreateFileW, DeleteFileW, FindClose, FindFirstFileExW,
+    FindNextFileW, FindExInfoBasic, FindExSearchNameMatch, GetFileAttributesW, ReadFile,
+    RemoveDirectoryW, SetEndOfFile, SetFileAttributesW, SetFilePointerEx, WriteFile,
+    CREATE_ALWAYS, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_BEGIN, FILE_FLAG_SEQUENTIAL_SCAN, FILE_SHARE_DELETE,
     FILE_SHARE_READ, FIND_FIRST_EX_LARGE_FETCH, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
     WIN32_FIND_DATAW,
@@ -27,6 +27,7 @@ use windows_sys::Win32::UI::Shell::{
 const SMALL_BUF_BYTES: usize = 256 * 1024;
 const LARGE_BUF_BYTES: usize = 4 * 1024 * 1024;
 const PREALLOC_THRESHOLD: u64 = 256 * 1024;
+const KERNEL_COPY_THRESHOLD: u64 = 1024 * 1024;
 
 struct AutoHandle(HANDLE);
 impl Drop for AutoHandle {
@@ -53,12 +54,37 @@ fn worker_count(work_items: usize) -> usize {
     (cpus.saturating_mul(2)).clamp(2, 16).min(work_items)
 }
 
+fn copy_file_kernel(src: &Path, dst: &Path) -> io::Result<()> {
+    let src_w = to_wide(src);
+    let dst_w = to_wide(dst);
+    let ok = unsafe {
+        CopyFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            None,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 fn copy_file_with_buf(
     src: &Path,
     dst: &Path,
     known_size: Option<u64>,
     buf: &mut Vec<u8>,
 ) -> io::Result<()> {
+    let size_hint = known_size.or_else(|| std::fs::metadata(src).ok().map(|m| m.len()));
+    if size_hint.is_some_and(|sz| sz >= KERNEL_COPY_THRESHOLD) {
+        return copy_file_kernel(src, dst);
+    }
+
     let src_w = to_wide(src);
     let src_raw = unsafe {
         CreateFileW(
@@ -93,8 +119,7 @@ fn copy_file_with_buf(
     }
     let dst_h = AutoHandle(dst_raw);
 
-    // Pre-allocate destination extents for larger files to avoid NTFS fragmentation & MFT growth stalls.
-    let size_hint = known_size.or_else(|| std::fs::metadata(src).ok().map(|m| m.len()));
+    // Pre-allocate destination extents for medium files to avoid NTFS fragmentation & MFT growth stalls.
     if let Some(sz) = size_hint {
         if sz >= PREALLOC_THRESHOLD && sz <= i64::MAX as u64 {
             unsafe {
