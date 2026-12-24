@@ -7,6 +7,10 @@ pub mod ink;
 pub mod kit;
 pub mod mpris;
 pub mod player;
+#[cfg(unix)]
+pub mod sandbox;
+#[cfg(not(unix))]
+#[path = "../../win_stubs/media_sandbox.rs"]
 pub mod sandbox;
 pub mod sound;
 pub mod strip;

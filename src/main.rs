@@ -1,98 +1,183 @@
+#[cfg(windows)]
+mod win_backend;
+#[cfg(windows)]
+fn main() {
+    win_backend::main();
+}
+
+#[cfg(unix)]
 mod backend;
+#[cfg(unix)]
 #[cfg(test)]
 #[path = "../tests/lib/cargo_artifacts.rs"]
 mod cargo_artifacts;
+#[cfg(unix)]
 mod cellwidth;
+#[cfg(unix)]
 mod chooser;
+#[cfg(unix)]
 mod claims;
+#[cfg(unix)]
 mod clip;
+#[cfg(unix)]
 mod defaults;
+#[cfg(unix)]
 mod desktopid;
+#[cfg(unix)]
 mod mount_fields;
+#[cfg(unix)]
 use flea::{error, heap};
+#[cfg(unix)]
 mod gui;
+#[cfg(unix)]
 #[cfg(test)]
 mod heap_tests;
+#[cfg(unix)]
 mod hyprkeys;
 // Tests swap in a catalog module that also carries the fixture catalogs.
+#[cfg(unix)]
 #[cfg(not(test))]
 use flea::i18n;
+#[cfg(unix)]
 #[cfg(test)]
 mod i18n {
     pub use flea::i18n::{I18n, Locale, Paths};
     #[path = "test_catalogs.rs"]
     pub(crate) mod test_catalogs;
 }
+#[cfg(unix)]
 mod cachewrite;
+#[cfg(unix)]
 mod captures;
+#[cfg(unix)]
 mod favourites;
+#[cfg(unix)]
 mod figurebuild;
+#[cfg(unix)]
 mod figurecache;
+#[cfg(unix)]
 mod figurehelper;
+#[cfg(unix)]
 mod figurestore;
+#[cfg(unix)]
 mod gvfsprefetch;
+#[cfg(unix)]
 mod icdexclude;
+#[cfg(unix)]
 mod imageopen;
+#[cfg(unix)]
 mod json;
+#[cfg(unix)]
 mod jsondoc;
+#[cfg(unix)]
 mod jsonmembers;
+#[cfg(unix)]
 mod jsonstring;
+#[cfg(unix)]
 mod launchargs;
+#[cfg(unix)]
 mod launcher;
+#[cfg(unix)]
 mod oflags;
+#[cfg(unix)]
 mod open;
+#[cfg(unix)]
 mod paths;
+#[cfg(unix)]
 mod persistdoc;
+#[cfg(unix)]
 mod plugincli;
+#[cfg(unix)]
 use flea::prefetch;
+#[cfg(unix)]
 mod procsignal;
+#[cfg(unix)]
 #[cfg(test)]
 mod proptest_support;
 // Descriptor passing for the thumbnail worker, the backend link and the clipboard helper.
+#[cfg(unix)]
 mod fdpass;
+#[cfg(unix)]
 #[cfg(test)]
 mod qsregistry;
+#[cfg(unix)]
 mod runfile;
+#[cfg(unix)]
 mod runid;
+#[cfg(unix)]
 mod shelf;
+#[cfg(unix)]
 mod shelfcli;
+#[cfg(unix)]
 mod shelfdrag;
+#[cfg(unix)]
 mod shelfops;
+#[cfg(unix)]
 mod shelfplaces;
+#[cfg(unix)]
 mod shelfplugin;
+#[cfg(unix)]
 mod shelfthumb;
+#[cfg(unix)]
 mod shelfundo;
+#[cfg(unix)]
 mod shelfzip;
+#[cfg(unix)]
 mod summon;
+#[cfg(unix)]
 mod tearoff;
+#[cfg(unix)]
 mod terminal;
+#[cfg(unix)]
 mod thp;
+#[cfg(unix)]
 #[cfg(test)]
 #[path = "../tests/lib/tiff_preview_fixtures.rs"]
 mod tiff_preview_fixtures;
+#[cfg(unix)]
 mod tui;
+#[cfg(unix)]
 mod udiskierule;
+#[cfg(unix)]
 mod uimigrate;
+#[cfg(unix)]
 mod uiplugins;
+#[cfg(unix)]
 mod uischema;
+#[cfg(unix)]
 mod uistate;
+#[cfg(unix)]
 mod uistatecli;
+#[cfg(unix)]
 mod uistore;
+#[cfg(unix)]
 mod unlock;
+#[cfg(unix)]
 mod update;
+#[cfg(unix)]
 mod usage;
+#[cfg(unix)]
 mod userfile;
+#[cfg(unix)]
 mod vulkan;
 
+#[cfg(unix)]
 use crate::backend::proto::error_line;
+#[cfg(unix)]
 use claims::{claim_both, claim_picker, icons, release_both};
+#[cfg(unix)]
 use std::io::{IsTerminal, Write as _};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::exit;
+#[cfg(unix)]
 pub(crate) use usage::usage;
 
 // A reveal names a file; the window opens on its parent with that entry selected.
+#[cfg(unix)]
 fn select_target(raw: &str) -> Option<(PathBuf, PathBuf)> {
     let path = if let Some(rest) = raw.strip_prefix("file://") {
         paths::uri_path(rest)
@@ -104,26 +189,31 @@ fn select_target(raw: &str) -> Option<(PathBuf, PathBuf)> {
 }
 
 // Only a flash picker invocation takes the verb: a bare flash is a path like any other, so a folder named flash still opens.
+#[cfg(unix)]
 pub(crate) fn flash_picker(args: &[String]) -> bool {
     args.get(1).map(String::as_str) == Some("flash")
         && args.get(2).map(String::as_str) == Some("choose")
 }
 
 // Sample input: ["flea", "--gui", "--version"] is stray; ["flea", "--tui", "--", "--version"] and ["flea", "--open", "--version"] name a path.
+#[cfg(unix)]
 fn stray_version(args: &[String]) -> bool {
     !matches!(args.get(1).map(String::as_str), Some("--open" | "--terminal"))
         && args.iter().take_while(|a| *a != "--").any(|a| a == "--version")
 }
 // One window's backend over stdin and stdout.
+#[cfg(unix)]
 pub(crate) fn serve_backend() -> ! {
     let code = backend::run::run();
     backend::pluginruntime::shutdown();
     backend::run::let_go_of_client();
     exit(code)
 }
+#[cfg(unix)]
 #[cfg(test)]
 mod copysrc_tests;
 
+#[cfg(unix)]
 fn main() {
     // args() panics on a non-UTF-8 argument and a Linux filename is any bytes, so each argument is carried as its exact text.
     let args: Vec<String> = std::env::args_os()
@@ -391,10 +481,12 @@ fn main() {
 }
 
 // TERM=dumb names a terminal that cannot move its cursor, so a drawn interface would only print escape codes.
+#[cfg(unix)]
 fn dumb_terminal(term: Option<&std::ffi::OsStr>) -> bool {
     term.is_some_and(|term| term == "dumb")
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 #[path = "main_tests.rs"]
 mod tests;

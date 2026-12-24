@@ -1,5 +1,10 @@
 //! User icon settings and bounded filesystem operations for visible rows.
+#[cfg(unix)]
 mod directory;
+#[cfg(not(unix))]
+#[path = "win_stubs/custom_icons_directory.rs"]
+mod directory;
+#[cfg(unix)]
 mod directory_fd;
 mod overrides;
 mod pack_directory;
@@ -71,13 +76,26 @@ pub fn open_image(path: &Path) -> Option<std::fs::File> {
 
 /// Opens the asset and confirms the file descriptor still belongs to this pack.
 pub fn open_pack_asset(root: &Path, asset: &Path) -> Option<(std::fs::File, PathBuf)> {
-    use std::os::fd::AsRawFd;
-    let file = open_image(asset)?;
-    let descriptor = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
-    if root.canonicalize().ok()?.as_path() != root
-        || !descriptor.read_link().ok()?.starts_with(root)
+    #[cfg(unix)]
     {
-        return None;
+        use std::os::fd::AsRawFd;
+        let file = open_image(asset)?;
+        let descriptor = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+        if root.canonicalize().ok()?.as_path() != root
+            || !descriptor.read_link().ok()?.starts_with(root)
+        {
+            return None;
+        }
+        Some((file, descriptor))
     }
-    Some((file, descriptor))
+    #[cfg(not(unix))]
+    {
+        let canonical = asset.canonicalize().ok()?;
+        let root_c = root.canonicalize().ok()?;
+        if !canonical.starts_with(&root_c) {
+            return None;
+        }
+        let file = open_image(&canonical)?;
+        Some((file, canonical))
+    }
 }

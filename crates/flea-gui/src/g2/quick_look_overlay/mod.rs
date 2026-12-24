@@ -18,6 +18,10 @@ mod doc_keys;
 mod geometry;
 pub mod glyph;
 mod hold;
+#[cfg(unix)]
+pub mod jail;
+#[cfg(not(unix))]
+#[path = "../../win_stubs/ql_jail.rs"]
 pub mod jail;
 mod lifetime;
 pub mod look;

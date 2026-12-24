@@ -1,17 +1,23 @@
-name: Windows Native Layer (flea.exe + flea-gui.exe)
+name: Windows Native Layer (real flea.exe + GPUI D3D11 flea-gui.exe)
 
 on:
   push:
     branches: [feat/windows-layer, main]
     paths:
-      - 'crates/flea-windows/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'src/**'
+      - 'crates/flea-gui/**'
       - 'packaging/windows/**'
       - 'keys.toml'
       - 'i18n/en/flea.json'
       - '.github/workflows/windows.yml'
   pull_request:
     paths:
-      - 'crates/flea-windows/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'src/**'
+      - 'crates/flea-gui/**'
       - 'packaging/windows/**'
       - '.github/workflows/windows.yml'
   workflow_dispatch:
@@ -22,18 +28,46 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build & test crates/flea-windows (flea.exe + flea-gui.exe)
+      - name: Install Rust stable (>= 1.100.1)
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build real flea.exe + real GPUI (D3D11 + DirectWrite) flea-gui.exe
         shell: pwsh
         run: .\packaging\windows\build-windows.ps1
 
-      - name: Smoke-test flea.exe CLI, canonical keys.toml & upstream Plugin Protocol v1
+      - name: Verify real flea.exe CLI, JSON-lines backend protocol (list/fsinfo/dirsize/plugins), and Plugin Protocol v1
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          .\dist\windows\flea.exe --version
-          .\dist\windows\flea.exe --list C:\ --json | Out-Null
+          $ver = .\dist\windows\flea.exe --version
+          Write-Host "Version: $ver"
+          if (-not ($ver -match "GPUI")) { throw "Expected real GPUI Windows layer version string" }
+
+          $listed = .\dist\windows\flea.exe --list C:\ --json | ConvertFrom-Json
+          if ($listed.Count -lt 1) { throw "Expected non-empty C:\ listing" }
+
           $keys = .\dist\windows\flea.exe keys
-          if (-not ($keys | Select-String "copy")) { throw "Expected canonical keys.toml bindings" }
+          if (-not ($keys -match "copy")) { throw "Expected canonical keys.toml bindings" }
+
+          # Smoke-test real JSON-lines backend wire protocol consumed by GPUI flea-gui.exe
+          $wireInput = @(
+            '{"c":"list","path":"/C:/","first":10}',
+            '{"c":"fsinfo"}',
+            '{"c":"dirsize","path":"/C:/Users"}',
+            '{"c":"plugins","id":1,"op":"list"}',
+            '{"c":"quit"}'
+          ) -join "`n"
+          $wireOut = $wireInput | .\dist\windows\flea.exe --backend
+          $wireJoined = $wireOut -join "`n"
+          if (-not ($wireJoined -match '"t":"listed"')) { throw "Missing listed reply from flea --backend" }
+          if (-not ($wireJoined -match '"t":"rows"'))   { throw "Missing rows reply from flea --backend" }
+          if (-not ($wireJoined -match '"t":"fsinfo"')) { throw "Missing fsinfo reply from flea --backend" }
+          if (-not ($wireJoined -match '"t":"plugins"')) { throw "Missing plugins reply from flea --backend" }
+          Write-Host "Backend wire protocol PASS ($($wireOut.Count) JSON lines)"
+
+          # Verify Plugin Protocol v1 CLI roundtrip
           .\dist\windows\flea.exe plugin validate examples\plugins\checksums
           .\dist\windows\flea.exe plugin add examples\plugins\checksums
           .\dist\windows\flea.exe plugin enable example.checksums
@@ -43,6 +77,11 @@ jobs:
           }
           .\dist\windows\flea.exe plugin disable example.checksums
           .\dist\windows\flea.exe plugin remove example.checksums
+
+          # Confirm real GPUI flea-gui.exe exists and is non-trivial (>1 MB)
+          $guiLen = (Get-Item .\dist\windows\flea-gui.exe).Length
+          Write-Host "Real GPUI flea-gui.exe size: $guiLen bytes"
+          if ($guiLen -lt 1000000) { throw "Expected real GPUI flea-gui.exe (>1 MB)" }
 
       - uses: actions/upload-artifact@v4
         with:

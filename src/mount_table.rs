@@ -1,6 +1,5 @@
 //! Mount paths and device identities from the Linux kernel's mountinfo table.
 use std::ffi::OsString;
-use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 
 pub struct Mount<'a> {
@@ -53,7 +52,7 @@ fn path(field: &str) -> PathBuf {
         decoded.push(byte);
         bytes = tail;
     }
-    PathBuf::from(OsString::from_vec(decoded))
+    PathBuf::from(crate::bytename::os_from_bytes(&decoded))
 }
 
 #[cfg(test)]
@@ -187,6 +186,10 @@ pub fn resolve_for_mount(
     Some(at)
 }
 
+#[cfg(unix)]
 #[path = "mount_table_watch.rs"]
+mod watch;
+#[cfg(not(unix))]
+#[path = "win_stubs/mount_table_watch.rs"]
 mod watch;
 pub use watch::{inotify_reliable, MountWatch};

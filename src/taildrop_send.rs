@@ -2,6 +2,7 @@ use crate::{bytename, runtime_program};
 use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
 use std::net::Ipv6Addr;
+#[cfg(unix)]
 use std::os::unix::fs::{symlink, DirBuilderExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -50,25 +51,32 @@ fn gui_sender_in(runtime: &Path, launcher: &Path) -> io::Result<PathBuf> {
     const PRIVATE_DIR_MODE: u32 = 0o700;
     let key = Sha256::digest(launcher.as_os_str().as_encoded_bytes());
     let directory = endpoint::directory(runtime)?.join(format!("taildrop-{key:x}"));
-    match fs::DirBuilder::new()
-        .mode(PRIVATE_DIR_MODE)
-        .create(&directory)
-    {
+    let mut db = fs::DirBuilder::new();
+    #[cfg(unix)]
+    db.mode(PRIVATE_DIR_MODE);
+    match db.create(&directory) {
         Ok(()) => (),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
         Err(error) => return Err(error),
     }
     endpoint::validate_runtime(&directory)?;
-    let alias = directory.join(GUI_SENDER);
-    match symlink(launcher, &alias) {
-        Ok(()) => Ok(alias),
-        Err(error)
-            if error.kind() == io::ErrorKind::AlreadyExists
-                && alias.read_link().as_deref().ok() == Some(launcher) =>
-        {
-            Ok(alias)
+    #[cfg(unix)]
+    {
+        let alias = directory.join(GUI_SENDER);
+        match symlink(launcher, &alias) {
+            Ok(()) => Ok(alias),
+            Err(error)
+                if error.kind() == io::ErrorKind::AlreadyExists
+                    && alias.read_link().as_deref().ok() == Some(launcher) =>
+            {
+                Ok(alias)
+            }
+            Err(error) => Err(error),
         }
-        Err(error) => Err(error),
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(launcher.to_path_buf())
     }
 }
 

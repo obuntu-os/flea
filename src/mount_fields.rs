@@ -1,4 +1,6 @@
-use std::{ffi::OsString, os::unix::ffi::OsStringExt, path::PathBuf};
+#[cfg(unix)]
+use std::os::unix::ffi::OsStringExt;
+use std::{ffi::OsString, path::PathBuf};
 
 // Sample: "24 1 8:1 / /mnt/data rw - ext4 /dev/sda1 rw" yields /mnt/data, ext4, 8:1 and /dev/sda1.
 pub(crate) fn parse_line(line: &str) -> Option<(PathBuf, String, String, String)> {
@@ -7,8 +9,12 @@ pub(crate) fn parse_line(line: &str) -> Option<(PathBuf, String, String, String)
     if fields.len() <= split + 2 || fields.len() < 5 {
         return None;
     }
+    #[cfg(unix)]
+    let mount_path = PathBuf::from(OsString::from_vec(unescape(fields[4])));
+    #[cfg(not(unix))]
+    let mount_path = PathBuf::from(OsString::from(String::from_utf8_lossy(&unescape(fields[4])).into_owned()));
     Some((
-        PathBuf::from(OsString::from_vec(unescape(fields[4]))),
+        mount_path,
         fields[split + 1].to_string(),
         fields[2].to_string(),
         fields[split + 2].to_string(),

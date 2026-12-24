@@ -2,7 +2,9 @@ use crate::state::Shell;
 use flea::ui_logic_settings_pages::{about, update};
 use flea::update_local::Layout;
 use gpui::Context;
+#[cfg(unix)]
 use std::ffi::{c_char, c_int, CString};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -28,25 +30,37 @@ fn owner(binary: &Path) -> String {
 }
 
 const DEFAULT_PATH: &str = "/bin:/usr/bin";
+#[cfg(unix)]
 const AT_FDCWD: c_int = -100;
+#[cfg(unix)]
 const X_OK: c_int = 1;
+#[cfg(unix)]
 const AT_EACCESS: c_int = 0x200;
 
+#[cfg(unix)]
 unsafe extern "C" {
     fn faccessat(dir: c_int, path: *const c_char, mode: c_int, flags: c_int) -> c_int;
 }
 
 fn can_execute(path: &Path) -> bool {
-    let Ok(name) = CString::new(path.as_os_str().as_bytes()) else {
-        return false;
-    };
-    // SAFETY: name is a live NUL-terminated path and faccessat only reads it.
-    path.is_file() && unsafe { faccessat(AT_FDCWD, name.as_ptr(), X_OK, AT_EACCESS) == 0 }
+    #[cfg(unix)]
+    {
+        let Ok(name) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: name is a live NUL-terminated path and faccessat only reads it.
+        path.is_file() && unsafe { faccessat(AT_FDCWD, name.as_ptr(), X_OK, AT_EACCESS) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
 }
 
 // Sample input: "flea" resolves through PATH and "./flea" uses the current directory.
 fn resolve(binary: PathBuf) -> Option<PathBuf> {
-    let path = if binary.as_os_str().as_bytes().contains(&b'/') {
+    let bytes = flea::bytename::os_bytes(binary.as_os_str());
+    let path = if bytes.contains(&b'/') || bytes.contains(&b'\\') {
         binary
     } else {
         let search = std::env::var_os("PATH").unwrap_or_else(|| DEFAULT_PATH.into());

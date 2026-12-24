@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Package Flea for Windows (flea.exe + flea-gui.exe + canonical i18n + bundled plugins).
+    Build & package real GPU-accelerated Flea for Windows (flea.exe + real GPUI D3D11 flea-gui.exe + plugins).
 #>
 [CmdletBinding()]
 param(
@@ -10,14 +10,12 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $RepoRoot  = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-$CrateDir  = Join-Path $RepoRoot "crates\flea-windows"
 $OutPath   = Join-Path $RepoRoot $OutDir
-$TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $CrateDir "target" }
+$TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $RepoRoot "target" }
 
-Push-Location $CrateDir
+Push-Location $RepoRoot
 try {
-    cargo test
-    cargo build --release
+    cargo build --release -p flea -p flea-gui
 } finally {
     Pop-Location
 }

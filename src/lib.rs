@@ -1,10 +1,18 @@
 //! Shared, dependency-free protocol primitives for Flea frontends.
 extern crate self as flea;
 
+#[cfg(unix)]
+pub mod app_scope;
+#[cfg(not(unix))]
+#[path = "win_stubs/app_scope.rs"]
 pub mod app_scope;
 pub mod backend_lines;
 pub mod build_info;
 pub mod bytename;
+#[cfg(unix)]
+pub mod child_output;
+#[cfg(not(unix))]
+#[path = "win_stubs/child_output.rs"]
 pub mod child_output;
 pub mod chooser_startup;
 pub mod colours;
@@ -16,6 +24,10 @@ pub mod desktop_palette;
 pub mod desktop_theme;
 pub mod dxf;
 pub mod error;
+#[cfg(unix)]
+pub mod executable_file;
+#[cfg(not(unix))]
+#[path = "win_stubs/executable_file.rs"]
 pub mod executable_file;
 pub mod favourites;
 #[cfg(test)]
@@ -33,6 +45,10 @@ pub mod jsondoc;
 mod jsonstring;
 pub mod keys;
 pub mod launch_child;
+#[cfg(unix)]
+pub mod mcp;
+#[cfg(not(unix))]
+#[path = "win_stubs/mcp.rs"]
 pub mod mcp;
 #[path = "backend/aliases.rs"]
 pub mod mime_aliases;
@@ -51,19 +67,39 @@ pub mod update_local;
 #[allow(dead_code)]
 mod persistdoc;
 pub mod plugin_runtime;
+#[cfg(unix)]
+pub mod prefetch;
+#[cfg(not(unix))]
+#[path = "win_stubs/prefetch.rs"]
 pub mod prefetch;
 pub mod preview_model;
 pub mod preview_resize;
 #[cfg(test)]
 mod proptest_support;
 // forkjail ends a job child here, the one place Flea signals by pid.
+#[cfg(unix)]
+pub mod procsignal;
+#[cfg(not(unix))]
+#[path = "win_stubs/procsignal.rs"]
 pub mod procsignal;
 // The thumbnail worker and the GUI's preview worker fork their confined children with forkjail, answering over fdpass.
+#[cfg(unix)]
 pub mod fdpass;
+#[cfg(not(unix))]
+#[path = "win_stubs/fdpass.rs"]
+pub mod fdpass;
+#[cfg(unix)]
+pub mod forkjail;
+#[cfg(not(unix))]
+#[path = "win_stubs/forkjail.rs"]
 pub mod forkjail;
 pub mod protocol;
 pub mod qscrash;
 pub mod rawname;
+#[cfg(unix)]
+pub mod rawthumb;
+#[cfg(not(unix))]
+#[path = "win_stubs/rawthumb.rs"]
 pub mod rawthumb;
 pub mod runharden;
 pub mod runtime_program;
@@ -75,6 +111,10 @@ pub mod terminal_launch;
 pub mod textdecode;
 pub mod theme;
 pub mod tiffbudget;
+#[cfg(unix)]
+pub mod trash_monitor;
+#[cfg(not(unix))]
+#[path = "win_stubs/trash_monitor.rs"]
 pub mod trash_monitor;
 pub mod ui_logic_archive_flash;
 pub mod ui_logic_context_menus;
