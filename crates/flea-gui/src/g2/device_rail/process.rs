@@ -218,6 +218,91 @@ impl Runner for ThreadRunner {
     }
 }
 
+#[cfg(windows)]
+fn windows_lsblk_json() -> String {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+    };
+
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_FIXED: u32 = 3;
+    const DRIVE_REMOTE: u32 = 4;
+    const DRIVE_CDROM: u32 = 5;
+
+    let mask = unsafe { GetLogicalDrives() };
+    let mut devices = Vec::new();
+    for i in 0..26u32 {
+        if (mask & (1 << i)) == 0 {
+            continue;
+        }
+        let letter = (b'A' + i as u8) as char;
+        let root = format!("{letter}:\\");
+        let root_w: Vec<u16> = OsStr::new(&root).encode_wide().chain(Some(0)).collect();
+        let dtype = unsafe { GetDriveTypeW(root_w.as_ptr()) };
+        let (rm, ro, tran, fallback) = match dtype {
+            DRIVE_REMOVABLE => (true, false, "usb", format!("USB Drive ({letter}:)")),
+            DRIVE_FIXED => (false, false, "sata", format!("Local Disk ({letter}:)")),
+            DRIVE_REMOTE => (false, false, "net", format!("Network Drive ({letter}:)")),
+            DRIVE_CDROM => (true, true, "sata", format!("CD/DVD ({letter}:)")),
+            _ => continue,
+        };
+
+        let mut vol_buf = [0u16; 128];
+        let mut fs_buf = [0u16; 64];
+        let info_ok = unsafe {
+            GetVolumeInformationW(
+                root_w.as_ptr(),
+                vol_buf.as_mut_ptr(),
+                vol_buf.len() as u32,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                fs_buf.as_mut_ptr(),
+                fs_buf.len() as u32,
+            )
+        };
+        if info_ok == 0 && (dtype == DRIVE_REMOVABLE || dtype == DRIVE_CDROM) {
+            // Skip empty card readers or optical drives with no media inserted.
+            continue;
+        }
+        let wide_str = |buf: &[u16]| -> String {
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            String::from_utf16_lossy(&buf[..len])
+        };
+        let vol = if info_ok != 0 { wide_str(&vol_buf) } else { String::new() };
+        let fstype = if info_ok != 0 { wide_str(&fs_buf) } else { String::new() };
+        let label = if vol.trim().is_empty() {
+            fallback
+        } else {
+            format!("{} ({letter}:)", vol.trim())
+        };
+
+        let mut avail = 0u64;
+        let mut total = 0u64;
+        let mut free = 0u64;
+        let _ = unsafe { GetDiskFreeSpaceExW(root_w.as_ptr(), &mut avail, &mut total, &mut free) };
+
+        let mount = format!("/{letter}:");
+        let dev = format!("{letter}:");
+        devices.push(format!(
+            r#"{{"name":"{}","path":"{}","label":"{}","mountpoints":["{}"],"fsroots":["/"],"rm":{},"ro":{},"tran":"{}","size":{},"type":"part","model":"{}","fstype":"{}","fsver":"","parttypename":"","parttype":"","pttype":"","partn":null,"uuid":""}}"#,
+            flea::json::escape(&dev),
+            flea::json::escape(&dev),
+            flea::json::escape(&label),
+            flea::json::escape(&mount),
+            rm,
+            ro,
+            tran,
+            total,
+            flea::json::escape(&dev),
+            flea::json::escape(&fstype),
+        ));
+    }
+    format!(r#"{{"blockdevices":[{}]}}"#, devices.join(","))
+}
+
 #[cfg(not(unix))]
 fn run(job: Job, control: &Control, send: &Sender<Event>) {
     let Some((program, args)) = job.argv.split_first() else {
@@ -228,7 +313,33 @@ fn run(job: Job, control: &Control, send: &Sender<Event>) {
         let _ = send.send_blocking(Event::Exited(Outcome::code(-1)));
         return;
     }
+    #[cfg(windows)]
+    {
+        if program == "lsblk" {
+            let _ = send.send_blocking(Event::Started);
+            let _ = send.send_blocking(Event::Exited(Outcome {
+                code: 0,
+                stdout: windows_lsblk_json(),
+                stderr: String::new(),
+            }));
+            return;
+        }
+        if program == "gio" {
+            let _ = send.send_blocking(Event::Exited(Outcome {
+                code: MISSING,
+                stdout: String::new(),
+                stderr: "gio is not used on Windows".into(),
+            }));
+            return;
+        }
+    }
     let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     command
         .args(args)
         .args(&job.native_args)

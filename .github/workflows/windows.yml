@@ -2,10 +2,11 @@ name: Windows Native Layer (real flea.exe + GPUI D3D11 flea-gui.exe)
 
 on:
   push:
-    branches: [main]
+    branches: [windows, main]
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'build.rs'
       - 'src/**'
       - 'crates/flea-gui/**'
       - 'packaging/windows/**'
@@ -82,6 +83,30 @@ jobs:
           $guiLen = (Get-Item .\dist\windows\flea-gui.exe).Length
           Write-Host "Real GPUI flea-gui.exe size: $guiLen bytes"
           if ($guiLen -lt 1000000) { throw "Expected real GPUI flea-gui.exe (>1 MB)" }
+
+          # Verify Win32 VERSIONINFO & embedded Flea icon resource in both EXEs
+          foreach ($exe in @(".\dist\windows\flea.exe", ".\dist\windows\flea-gui.exe")) {
+            $vi = (Get-Item $exe).VersionInfo
+            Write-Host "VersionInfo($exe): Product=$($vi.ProductName) FileVersion=$($vi.FileVersion)"
+            if ($vi.ProductName -ne "Flea") { throw "Missing embedded Win32 resource/ProductName in $exe" }
+          }
+
+          # Verify --update check prints valid 4-field answer
+          $upd = .\dist\windows\flea.exe --update check
+          Write-Host "Update check: $upd"
+          if (-not ($upd -match '^(current|available|failed) release \S+ \S+$')) {
+            throw "Unexpected --update check format: $upd"
+          }
+
+          # Verify --default + --default off clean HKCU roundtrip
+          .\dist\windows\flea.exe --default
+          $regVal = (Get-ItemProperty -Path "HKCU:\Software\Classes\Directory\shell").'(default)'
+          if ($regVal -ne "flea") { throw "Expected HKCU default handler 'flea', got '$regVal'" }
+          .\dist\windows\flea.exe --default off
+          if (Test-Path "HKCU:\Software\Classes\Directory\shell\flea") {
+            throw "Expected --default off to clean up HKCU Directory\shell\flea"
+          }
+          Write-Host "Windows --default roundtrip PASS"
 
       - uses: actions/upload-artifact@v4
         with:

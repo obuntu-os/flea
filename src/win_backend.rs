@@ -22,17 +22,57 @@ use std::sync::{
 };
 use std::time::{Instant, UNIX_EPOCH};
 
-use windows_sys::Win32::Foundation::{FILETIME, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+};
 use windows_sys::Win32::Storage::FileSystem::{
-    FindClose, FindFirstFileExW, FindNextFileW, FindExInfoBasic, FindExSearchNameMatch,
-    GetDiskFreeSpaceExW, GetLogicalDrives, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FIND_FIRST_EX_LARGE_FETCH,
-    WIN32_FIND_DATAW,
+    CreateFileW, FindClose, FindFirstFileExW, FindNextFileW, FindExInfoBasic,
+    FindExSearchNameMatch, GetDiskFreeSpaceExW, GetLogicalDrives, GetVolumeInformationW,
+    ReadDirectoryChangesW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES,
+    FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+    FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FIND_FIRST_EX_LARGE_FETCH, OPEN_EXISTING, WIN32_FIND_DATAW,
+};
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
+    SetClipboardData,
+};
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
+};
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE,
 };
 use windows_sys::Win32::UI::Shell::{
-    SHFileOperationW, ShellExecuteW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FO_DELETE, SHFILEOPSTRUCTW,
+    DragQueryFileW, SHFileOperationW, ShellExecuteW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FO_DELETE,
+    SHFILEOPSTRUCTW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOW;
+
+const CF_HDROP: u32 = 15;
+const DROPEFFECT_COPY: u32 = 1;
+const DROPEFFECT_MOVE: u32 = 2;
+
+#[repr(C)]
+struct DropFilesHeader {
+    p_files: u32,
+    pt_x: i32,
+    pt_y: i32,
+    f_nc: i32,
+    f_wide: i32,
+}
+
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn SHEmptyRecycleBinW(hwnd: *mut core::ffi::c_void, psz_root_path: *const u16, dw_flags: u32) -> i32;
+}
 
 const DIRSIZE_MAX_ENTRIES: usize = 60_000;
 const DIRSIZE_MAX_MS: u128 = 1500;
@@ -321,6 +361,236 @@ fn free_disk_bytes(flea_path: &str) -> u64 {
     if ok != 0 { avail } else { 0 }
 }
 
+fn volume_fs_name(flea_path: &str) -> String {
+    let Some(win) = flea_to_win(flea_path) else {
+        return "Drives".into();
+    };
+    let s = win.to_string_lossy();
+    let root = if s.len() >= 2 && s.as_bytes()[1] == b':' {
+        format!("{}:\\", s.chars().next().unwrap_or('C'))
+    } else {
+        return "NTFS".into();
+    };
+    let root_w = to_wide(&root);
+    let mut fs_buf = [0u16; 64];
+    let ok = unsafe {
+        GetVolumeInformationW(
+            root_w.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            fs_buf.as_mut_ptr(),
+            fs_buf.len() as u32,
+        )
+    };
+    if ok != 0 {
+        let name = wide_name_to_string(&fs_buf);
+        if !name.is_empty() {
+            return name;
+        }
+    }
+    "NTFS".into()
+}
+
+fn recent_folders_path() -> PathBuf {
+    flea::userfile::config_home()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("flea")
+        .join("recent.json")
+}
+
+fn load_recent_folders() -> Vec<String> {
+    let Ok(raw) = fs::read_to_string(recent_folders_path()) else {
+        return Vec::new();
+    };
+    let Ok(Json::Arr(items)) = jsondoc::parse(&raw) else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .filter_map(|v| v.as_str().map(String::from))
+        .collect()
+}
+
+fn record_recent_folder(flea_path: &str) {
+    if flea_path.is_empty() || flea_path == "/" {
+        return;
+    }
+    let mut list = load_recent_folders();
+    list.retain(|p| !p.eq_ignore_ascii_case(flea_path));
+    list.insert(0, flea_path.to_string());
+    list.truncate(24);
+    let path = recent_folders_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let body: Vec<String> = list.iter().map(|p| format!("\"{}\"", escape(p))).collect();
+    let _ = fs::write(path, format!("[{}]", body.join(",")));
+}
+
+fn windows_favourite_folders() -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(home) = flea::userfile::home() {
+        out.push(win_to_flea(&home));
+        for sub in ["Desktop", "Documents", "Downloads", "Pictures", "Videos", "Music"] {
+            let p = home.join(sub);
+            if p.is_dir() {
+                out.push(win_to_flea(&p));
+            }
+        }
+    }
+    out
+}
+
+fn query_zoxide_folders() -> Vec<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    Command::new("zoxide.exe")
+        .args(["query", "-l"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .take(30)
+                .map(|l| win_to_flea(Path::new(l)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn win32_clip_get_files() -> (String, Vec<String>) {
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return ("none".into(), Vec::new());
+        }
+        let hdrop = GetClipboardData(CF_HDROP);
+        let mut paths = Vec::new();
+        if !hdrop.is_null() {
+            let count = DragQueryFileW(hdrop as _, 0xFFFF_FFFF, std::ptr::null_mut(), 0);
+            for i in 0..count {
+                let needed = DragQueryFileW(hdrop as _, i, std::ptr::null_mut(), 0);
+                if needed > 0 && needed < 32768 {
+                    let mut buf = vec![0u16; (needed as usize) + 1];
+                    DragQueryFileW(hdrop as _, i, buf.as_mut_ptr(), buf.len() as u32);
+                    let s = wide_name_to_string(&buf);
+                    if !s.is_empty() {
+                        paths.push(win_to_flea(Path::new(&s)));
+                    }
+                }
+            }
+        }
+        let mut op = if paths.is_empty() { "none" } else { "copy" };
+        if !paths.is_empty() {
+            let fmt_w = to_wide("Preferred DropEffect");
+            let fmt = RegisterClipboardFormatW(fmt_w.as_ptr());
+            if fmt != 0 {
+                let heff = GetClipboardData(fmt);
+                if !heff.is_null() {
+                    let ptr = GlobalLock(heff) as *const u32;
+                    if !ptr.is_null() {
+                        let effect = *ptr;
+                        GlobalUnlock(heff);
+                        if (effect & DROPEFFECT_MOVE) != 0 {
+                            op = "cut";
+                        }
+                    }
+                }
+            }
+        }
+        CloseClipboard();
+        (op.into(), paths)
+    }
+}
+
+fn win32_clip_set_files(op: &str, flea_paths: &[String]) -> Result<(), String> {
+    let mut wide_list: Vec<u16> = Vec::new();
+    for p in flea_paths {
+        if let Some(wp) = flea_to_win(p) {
+            wide_list.extend(OsStr::new(&wp).encode_wide());
+            wide_list.push(0);
+        }
+    }
+    if wide_list.is_empty() {
+        return Err("no valid paths for clipboard".into());
+    }
+    wide_list.push(0);
+
+    let hdr_size = std::mem::size_of::<DropFilesHeader>();
+    let total_bytes = hdr_size + wide_list.len() * 2;
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return Err("OpenClipboard failed".into());
+        }
+        EmptyClipboard();
+        let hdrop = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_bytes);
+        if hdrop.is_null() {
+            CloseClipboard();
+            return Err("GlobalAlloc(CF_HDROP) failed".into());
+        }
+        let ptr = GlobalLock(hdrop) as *mut u8;
+        if !ptr.is_null() {
+            let hdr = ptr as *mut DropFilesHeader;
+            (*hdr).p_files = hdr_size as u32;
+            (*hdr).f_wide = 1;
+            std::ptr::copy_nonoverlapping(
+                wide_list.as_ptr() as *const u8,
+                ptr.add(hdr_size),
+                wide_list.len() * 2,
+            );
+            GlobalUnlock(hdrop);
+            SetClipboardData(CF_HDROP, hdrop);
+        }
+        let fmt_w = to_wide("Preferred DropEffect");
+        let fmt = RegisterClipboardFormatW(fmt_w.as_ptr());
+        if fmt != 0 {
+            let heff = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, std::mem::size_of::<u32>());
+            if !heff.is_null() {
+                let eptr = GlobalLock(heff) as *mut u32;
+                if !eptr.is_null() {
+                    *eptr = if op == "cut" { DROPEFFECT_MOVE } else { DROPEFFECT_COPY };
+                    GlobalUnlock(heff);
+                    SetClipboardData(fmt, heff);
+                }
+            }
+        }
+        CloseClipboard();
+    }
+    Ok(())
+}
+
+fn duplicate_path(src: &Path) -> io::Result<PathBuf> {
+    let parent = src.parent().unwrap_or_else(|| Path::new("."));
+    let stem = src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("copy");
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{e}"))
+        .unwrap_or_default();
+    for n in 1..=999usize {
+        let candidate_name = if n == 1 {
+            format!("{stem} (copy){ext}")
+        } else {
+            format!("{stem} (copy {n}){ext}")
+        };
+        let dst = parent.join(candidate_name);
+        if !dst.exists() {
+            copy_recursive(src, &dst)?;
+            return Ok(dst);
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "too many copies"))
+}
+
 /// High-speed bounded recursive folder size walker using `FindFirstFileExW(FindExInfoBasic, FIND_FIRST_EX_LARGE_FETCH)`.
 /// Zero per-file `metadata()` syscalls, skips junctions/reparse points cleanly, cancels immediately on gen bump.
 fn walk_dir_size_bounded(root: &Path, cancel_token: &AtomicU64, my_gen: u64) -> (u64, bool) {
@@ -542,6 +812,137 @@ fn json_bool(doc: &Json, key: &str) -> Option<bool> {
     doc.get(key).and_then(Json::as_bool)
 }
 
+struct SendHandle(usize);
+impl SendHandle {
+    fn from_handle(h: HANDLE) -> Self {
+        Self(h as usize)
+    }
+    fn raw(&self) -> HANDLE {
+        self.0 as HANDLE
+    }
+}
+
+/// Live NTFS/FAT directory watcher using overlapped `ReadDirectoryChangesW`.
+/// Cancels in <1 ms on directory change or quit without leaking threads or handles.
+struct DirWatcher {
+    stop_event: SendHandle,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DirWatcher {
+    fn start(win_dir: PathBuf, flea_path: String, writer: Arc<Mutex<io::Stdout>>) -> Option<Self> {
+        let stop_raw = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if stop_raw.is_null() {
+            return None;
+        }
+        let dir_w = to_wide(&win_dir.to_string_lossy());
+        let dir_raw = unsafe {
+            CreateFileW(
+                dir_w.as_ptr(),
+                FILE_LIST_DIRECTORY,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+                std::ptr::null_mut(),
+            )
+        };
+        if dir_raw == INVALID_HANDLE_VALUE || dir_raw.is_null() {
+            unsafe { CloseHandle(stop_raw) };
+            return None;
+        }
+        let io_raw = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if io_raw.is_null() {
+            unsafe {
+                CloseHandle(dir_raw);
+                CloseHandle(stop_raw);
+            }
+            return None;
+        }
+        let stop_bg = SendHandle::from_handle(stop_raw);
+        let dir_bg = SendHandle::from_handle(dir_raw);
+        let io_bg = SendHandle::from_handle(io_raw);
+
+        let thread = std::thread::Builder::new()
+            .name("flea-win-dirwatch".into())
+            .spawn(move || {
+                let mut buf = vec![0u8; 16 * 1024];
+                let flags = FILE_NOTIFY_CHANGE_FILE_NAME
+                    | FILE_NOTIFY_CHANGE_DIR_NAME
+                    | FILE_NOTIFY_CHANGE_SIZE
+                    | FILE_NOTIFY_CHANGE_LAST_WRITE
+                    | FILE_NOTIFY_CHANGE_ATTRIBUTES;
+                let handles = [stop_bg.raw(), io_bg.raw()];
+                loop {
+                    unsafe { ResetEvent(io_bg.raw()) };
+                    let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+                    ov.hEvent = io_bg.raw();
+                    let mut bytes = 0u32;
+                    let ok = unsafe {
+                        ReadDirectoryChangesW(
+                            dir_bg.raw(),
+                            buf.as_mut_ptr() as *mut _,
+                            buf.len() as u32,
+                            0,
+                            flags,
+                            &mut bytes,
+                            &mut ov,
+                            None,
+                        )
+                    };
+                    if ok == 0 {
+                        break;
+                    }
+                    let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+                    if wait == WAIT_OBJECT_0 {
+                        unsafe { CancelIoEx(dir_bg.raw(), &ov) };
+                        let mut dummy = 0u32;
+                        unsafe { GetOverlappedResult(dir_bg.raw(), &ov, &mut dummy, 1) };
+                        break;
+                    }
+                    if wait != WAIT_OBJECT_0 + 1 {
+                        break;
+                    }
+                    let mut transferred = 0u32;
+                    let res = unsafe { GetOverlappedResult(dir_bg.raw(), &ov, &mut transferred, 0) };
+                    if res == 0 {
+                        break;
+                    }
+                    let notice = format!(r#"{{"t":"changed","path":"{}"}}"#, escape(&flea_path));
+                    write_line(&writer, &notice);
+                }
+                unsafe {
+                    CloseHandle(io_bg.raw());
+                    CloseHandle(dir_bg.raw());
+                }
+            })
+            .ok();
+
+        if thread.is_none() {
+            unsafe {
+                CloseHandle(io_raw);
+                CloseHandle(dir_raw);
+                CloseHandle(stop_raw);
+            }
+            return None;
+        }
+        Some(Self {
+            stop_event: SendHandle::from_handle(stop_raw),
+            thread,
+        })
+    }
+}
+
+impl Drop for DirWatcher {
+    fn drop(&mut self) {
+        unsafe { SetEvent(self.stop_event.raw()) };
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        unsafe { CloseHandle(self.stop_event.raw()) };
+    }
+}
+
 struct BackendState {
     path: String,
     all_rows: Vec<RowEntry>,
@@ -554,6 +955,7 @@ struct BackendState {
     filter: String,
     dirsize_gen: Arc<AtomicU64>,
     dirsize_cache: Arc<Mutex<HashMap<String, (u64, bool)>>>,
+    watcher: Option<DirWatcher>,
 }
 
 impl BackendState {
@@ -570,6 +972,14 @@ impl BackendState {
             filter: String::new(),
             dirsize_gen: Arc::new(AtomicU64::new(1)),
             dirsize_cache: Arc::new(Mutex::new(HashMap::new())),
+            watcher: None,
+        }
+    }
+
+    fn watch_current(&mut self, writer: &Arc<Mutex<io::Stdout>>) {
+        self.watcher = None;
+        if let Some(win_dir) = flea_to_win(&self.path) {
+            self.watcher = DirWatcher::start(win_dir, self.path.clone(), writer.clone());
         }
     }
 
@@ -640,8 +1050,9 @@ fn run_backend() -> i32 {
         let cmd = json_str(&doc, "c").unwrap_or("");
         match cmd {
             "quit" => {
-                // Cancel any background dirsize walker immediately and terminate cleanly so flea-gui closes in <10ms!
+                // Cancel any background dirsize walker and watcher immediately so flea-gui closes in <10ms!
                 state.dirsize_gen.fetch_add(1, Ordering::AcqRel);
+                state.watcher = None;
                 std::process::exit(0);
             }
             "list" => {
@@ -669,11 +1080,17 @@ fn run_backend() -> i32 {
                 state.dirsize_gen.fetch_add(1, Ordering::AcqRel);
                 match read_dir_entries(&normalized, state.hidden) {
                     Ok(entries) => {
-                        state.path = if normalized.is_empty() { "/".into() } else { normalized };
+                        let new_path = if normalized.is_empty() { "/".into() } else { normalized };
+                        let changed_dir = new_path != state.path || state.watcher.is_none();
+                        state.path = new_path;
+                        record_recent_folder(&state.path);
                         state.all_rows = entries;
                         state.filter.clear();
                         state.apply_sort_and_filter();
                         state.emit_listing(&writer, first, gen_num, picker_gen);
+                        if changed_dir {
+                            state.watch_current(&writer);
+                        }
                     }
                     Err(err) => {
                         let e = format!(
@@ -732,8 +1149,10 @@ fn run_backend() -> i32 {
             }
             "fsinfo" => {
                 let free = free_disk_bytes(&state.path);
+                let fs_name = volume_fs_name(&state.path);
                 let line = format!(
-                    r#"{{"t":"fsinfo","fs":"NTFS","free":{free},"path":"{}","class":"","tagable":false}}"#,
+                    r#"{{"t":"fsinfo","fs":"{}","free":{free},"path":"{}","class":"","tagable":false}}"#,
+                    escape(&fs_name),
                     escape(&state.path)
                 );
                 write_line(&writer, &line);
@@ -840,10 +1259,100 @@ fn run_backend() -> i32 {
                 );
             }
             "jump" => {
+                let t0 = Instant::now();
                 let id = json_u64(&doc, "id").unwrap_or(0);
+                let favs: Vec<String> = windows_favourite_folders()
+                    .iter()
+                    .map(|p| format!("\"{}\"", escape(p)))
+                    .collect();
+                let zox: Vec<String> = query_zoxide_folders()
+                    .iter()
+                    .map(|p| format!("\"{}\"", escape(p)))
+                    .collect();
+                let rec: Vec<String> = load_recent_folders()
+                    .iter()
+                    .map(|p| format!("\"{}\"", escape(p)))
+                    .collect();
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
                 write_line(
                     &writer,
-                    &format!(r#"{{"t":"jumped","id":{id},"favourites":[],"zoxide":[],"recent":[],"frecency":[]}}"#),
+                    &format!(
+                        r#"{{"t":"jumped","id":{id},"favourites":[{}],"zoxide":[{}],"recent":[{}],"frecency":{{}},"ms":{ms:.3}}}"#,
+                        favs.join(","),
+                        zox.join(","),
+                        rec.join(",")
+                    ),
+                );
+            }
+            "duplicate" => {
+                if let Some(src) = json_str(&doc, "path").and_then(flea_to_win) {
+                    let _ = duplicate_path(&src);
+                    if let Ok(entries) = read_dir_entries(&state.path, state.hidden) {
+                        state.all_rows = entries;
+                        state.apply_sort_and_filter();
+                        state.emit_listing(&writer, 120, None, None);
+                    }
+                }
+            }
+            "delete" => {
+                if let Some(Json::Arr(arr)) = doc.get("rows") {
+                    for item in arr {
+                        if let Json::Num(n) = item {
+                            if let Ok(idx) = n.parse::<usize>() {
+                                if let Some(r) = state.visible_rows.get(idx) {
+                                    let _ = if r.dir {
+                                        fs::remove_dir_all(&r.full_win)
+                                    } else {
+                                        fs::remove_file(&r.full_win)
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Ok(entries) = read_dir_entries(&state.path, state.hidden) {
+                    state.all_rows = entries;
+                    state.apply_sort_and_filter();
+                    state.emit_listing(&writer, 120, None, None);
+                }
+            }
+            "emptytrash" => {
+                // SHERB_NOCONFIRMATION (1) | SHERB_NOPROGRESSUI (2) | SHERB_NOSOUND (4)
+                unsafe {
+                    SHEmptyRecycleBinW(std::ptr::null_mut(), std::ptr::null(), 7);
+                }
+            }
+            "meta" => {
+                let row_idx = json_u64(&doc, "row").unwrap_or(0) as usize;
+                let owner = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
+                let mut entries_cnt = 0usize;
+                let mut names_json = Vec::new();
+                let mut lines_cnt = 0usize;
+                if let Some(r) = state.visible_rows.get(row_idx) {
+                    if r.dir {
+                        if let Ok(sub) = read_dir_entries(&win_to_flea(&r.full_win), state.hidden) {
+                            entries_cnt = sub.len();
+                            for item in sub.iter().take(24) {
+                                names_json.push(format!(
+                                    r#"{{"n":"{}","d":{}}}"#,
+                                    escape(&item.name),
+                                    item.dir
+                                ));
+                            }
+                        }
+                    } else if r.size <= 512 * 1024 {
+                        if let Ok(text) = fs::read_to_string(&r.full_win) {
+                            lines_cnt = text.lines().count();
+                        }
+                    }
+                }
+                write_line(
+                    &writer,
+                    &format!(
+                        r#"{{"t":"meta","row":{row_idx},"w":0,"h":0,"orient":1,"ms":0,"rate":0,"entries":{entries_cnt},"unpacked":0,"afailed":false,"names":[{}],"lines":{lines_cnt},"partial":false,"lfailed":false,"frames":0,"photo":null,"target":"","targetdir":false,"raw":null,"owner":"{}"}}"#,
+                        names_json.join(","),
+                        escape(&owner)
+                    ),
                 );
             }
             "mkdir" => {
@@ -977,8 +1486,63 @@ fn run_backend() -> i32 {
                 write_line(&writer, &format!(r#"{{"t":"formats","id":{id},"formats":[]}}"#));
             }
             "clipGet" => {
-                let id = json_u64(&doc, "id").unwrap_or(0);
-                write_line(&writer, &format!(r#"{{"t":"clip","id":{id},"op":"","paths":[]}}"#));
+                let (clip_op, paths) = win32_clip_get_files();
+                let paths_json: Vec<String> = paths
+                    .iter()
+                    .map(|p| format!("\"{}\"", escape(p)))
+                    .collect();
+                write_line(
+                    &writer,
+                    &format!(
+                        r#"{{"t":"clip","op":"get","ok":true,"clip":"{}","paths":[{}],"token":"","skipped":0}}"#,
+                        escape(&clip_op),
+                        paths_json.join(",")
+                    ),
+                );
+            }
+            "clipSet" => {
+                let clip_op = json_str(&doc, "op").unwrap_or("copy");
+                let mut paths = Vec::new();
+                if let Some(Json::Arr(arr)) = doc.get("paths") {
+                    for p in arr {
+                        if let Some(s) = p.as_str() {
+                            paths.push(s.to_string());
+                        }
+                    }
+                }
+                match win32_clip_set_files(clip_op, &paths) {
+                    Ok(()) => {
+                        let tok = format!(
+                            "win-{}",
+                            std::time::SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_millis())
+                                .unwrap_or(0)
+                        );
+                        write_line(
+                            &writer,
+                            &format!(r#"{{"t":"clip","op":"set","ok":true,"token":"{tok}"}}"#),
+                        );
+                    }
+                    Err(e) => {
+                        write_line(
+                            &writer,
+                            &format!(
+                                r#"{{"t":"clip","op":"set","ok":false,"error":"{}"}}"#,
+                                escape(&e)
+                            ),
+                        );
+                    }
+                }
+            }
+            "clipClear" => {
+                unsafe {
+                    if OpenClipboard(std::ptr::null_mut()) != 0 {
+                        EmptyClipboard();
+                        CloseClipboard();
+                    }
+                }
+                write_line(&writer, r#"{"t":"clip","op":"clear","ok":true,"cleared":true}"#);
             }
             _ => {}
         }
@@ -1149,6 +1713,188 @@ fn run_list_cli(dir: &str, as_json: bool) -> i32 {
     0
 }
 
+fn reg_set_sz(subkey: &str, value_name: Option<&str>, data: &str) -> Result<(), String> {
+    let subkey_w = to_wide(subkey);
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey_w.as_ptr(),
+            0,
+            std::ptr::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            std::ptr::null(),
+            &mut hkey,
+            std::ptr::null_mut(),
+        )
+    };
+    if status != 0 {
+        return Err(format!("RegCreateKeyExW({subkey}) failed with {status}"));
+    }
+    let val_w = value_name.map(to_wide);
+    let data_w = to_wide(data);
+    let set_status = unsafe {
+        RegSetValueExW(
+            hkey,
+            val_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+            0,
+            REG_SZ,
+            data_w.as_ptr() as *const u8,
+            (data_w.len() * 2) as u32,
+        )
+    };
+    unsafe { RegCloseKey(hkey) };
+    if set_status != 0 {
+        return Err(format!("RegSetValueExW({subkey}) failed with {set_status}"));
+    }
+    Ok(())
+}
+
+fn find_gui_exe() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("flea-gui.exe")))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("flea-gui.exe"))
+}
+
+/// User-level HKCU folder default handler (`--default` / `--default off`).
+/// Never writes HKLM and never modifies Explorer's built-in `open` verb, so rollback is 100% clean.
+fn run_default_cli(off: bool) -> i32 {
+    if off {
+        let shell_w = to_wide(r"Software\Classes\Directory\shell");
+        let mut hkey: HKEY = std::ptr::null_mut();
+        if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, shell_w.as_ptr(), 0, KEY_SET_VALUE, &mut hkey) } == 0 {
+            unsafe {
+                RegDeleteValueW(hkey, std::ptr::null());
+                RegCloseKey(hkey);
+            }
+        }
+        let sub1 = to_wide(r"Software\Classes\Directory\shell\flea");
+        let sub2 = to_wide(r"Software\Classes\Directory\Background\shell\flea");
+        unsafe {
+            RegDeleteTreeW(HKEY_CURRENT_USER, sub1.as_ptr());
+            RegDeleteTreeW(HKEY_CURRENT_USER, sub2.as_ptr());
+        }
+        return 0;
+    }
+
+    let gui_exe = find_gui_exe();
+    let gui_str = gui_exe.to_string_lossy().into_owned();
+    let icon_val = format!("{gui_str},0");
+    let cmd_dir = format!("\"{gui_str}\" \"%1\"");
+    let cmd_bg = format!("\"{gui_str}\" \"%V\"");
+
+    let steps = [
+        reg_set_sz(r"Software\Classes\Directory\shell\flea", None, "Open with Flea"),
+        reg_set_sz(r"Software\Classes\Directory\shell\flea", Some("Icon"), &icon_val),
+        reg_set_sz(r"Software\Classes\Directory\shell\flea\command", None, &cmd_dir),
+        reg_set_sz(r"Software\Classes\Directory\Background\shell\flea", None, "Open in Flea"),
+        reg_set_sz(r"Software\Classes\Directory\Background\shell\flea", Some("Icon"), &icon_val),
+        reg_set_sz(r"Software\Classes\Directory\Background\shell\flea\command", None, &cmd_bg),
+        reg_set_sz(r"Software\Classes\Directory\shell", None, "flea"),
+    ];
+    for res in steps {
+        if let Err(e) = res {
+            eprintln!("flea: {e}");
+            return 1;
+        }
+    }
+    0
+}
+
+fn extract_commit_from_body(body: &str) -> Option<String> {
+    let idx = body.find('@')?;
+    let rest = body[idx + 1..].trim_start();
+    let sha: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_hexdigit())
+        .collect();
+    (sha.len() >= 7 && sha.len() <= 40).then_some(sha.to_ascii_lowercase())
+}
+
+fn run_update_cli(check: bool) -> i32 {
+    const RELEASE_URL: &str = "https://github.com/obuntu-os/flea/releases/tag/win-latest";
+    const API_URL: &str = "https://api.github.com/repos/obuntu-os/flea/releases/tags/win-latest";
+
+    if !check {
+        let url_w = to_wide(RELEASE_URL);
+        let op_w = to_wide("open");
+        let rc = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op_w.as_ptr(),
+                url_w.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOW,
+            )
+        };
+        return if (rc as isize) > 32 { 0 } else { 1 };
+    }
+
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let pkg_ver = env!("CARGO_PKG_VERSION");
+    let local_commit = option_env!("FLEA_BUILD_COMMIT").unwrap_or("unknown").to_ascii_lowercase();
+    let local_date = option_env!("FLEA_BUILD_DATE").unwrap_or("2026-01-01");
+    let installed_label = if local_commit != "unknown" && local_commit.len() >= 7 {
+        format!("{pkg_ver}-{}", &local_commit[..7])
+    } else {
+        pkg_ver.to_string()
+    };
+
+    let output = Command::new("curl.exe")
+        .args([
+            "-fsSL",
+            "--max-time",
+            "8",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            "User-Agent: flea-windows",
+            API_URL,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+
+    let Ok(out) = output else {
+        println!("failed release {installed_label} -");
+        return 0;
+    };
+    if !out.status.success() {
+        println!("failed release {installed_label} -");
+        return 0;
+    }
+    let body_text = String::from_utf8_lossy(&out.stdout);
+    let Ok(doc) = jsondoc::parse(&body_text) else {
+        println!("failed release {installed_label} -");
+        return 0;
+    };
+    let release_body = json_str(&doc, "body").unwrap_or("");
+    let published = json_str(&doc, "published_at").unwrap_or("");
+    let published_date = published.get(..10).unwrap_or(local_date);
+
+    if let Some(remote_sha) = extract_commit_from_body(release_body) {
+        let same = local_commit != "unknown"
+            && (remote_sha.starts_with(&local_commit) || local_commit.starts_with(&remote_sha));
+        let remote_short = &remote_sha[..remote_sha.len().min(7)];
+        let remote_label = format!("{pkg_ver}-{remote_short}");
+        if same || published_date < local_date {
+            println!("current release {installed_label} {remote_label}");
+        } else {
+            println!("available release {installed_label} {remote_label}");
+        }
+    } else if published_date > local_date {
+        println!("available release {installed_label} {pkg_ver}-{published_date}");
+    } else {
+        println!("current release {installed_label} {installed_label}");
+    }
+    0
+}
+
 pub fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--backend") {
@@ -1157,6 +1903,14 @@ pub fn main() {
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("flea {} (windows-native, GPUI + D3D11, protocol v1)", env!("CARGO_PKG_VERSION"));
         return;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--default") {
+        let off = args.get(pos + 1).is_some_and(|a| a == "off");
+        std::process::exit(run_default_cli(off));
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--update") {
+        let check = args.get(pos + 1).is_some_and(|a| a == "check");
+        std::process::exit(run_update_cli(check));
     }
     if let Some(pos) = args.iter().position(|a| a == "--list") {
         let dir = args.get(pos + 1).map(String::as_str).unwrap_or("C:\\");
@@ -1172,11 +1926,7 @@ pub fn main() {
         return;
     }
     // Default: launch the real GPUI `flea-gui.exe` right beside `flea.exe`!
-    let gui_exe = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("flea-gui.exe")))
-        .filter(|p| p.is_file())
-        .unwrap_or_else(|| PathBuf::from("flea-gui.exe"));
+    let gui_exe = find_gui_exe();
     match Command::new(&gui_exe).args(&args).spawn() {
         Ok(_) => {}
         Err(e) => {

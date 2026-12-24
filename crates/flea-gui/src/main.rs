@@ -287,6 +287,7 @@ fn main() {
                     shell.follow_locale(&service, cx);
                     shell.follow_presentation(&presentation_service, window, cx);
                     window::icon_sync::after_first_frame(window, cx);
+                    window::win_icon::apply_to_current_thread_windows();
                 },
                 cx,
             );

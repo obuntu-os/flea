@@ -7,7 +7,136 @@ use std::{
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("build output directory"));
+    emit_build_metadata();
+    embed_windows_resources(&output)?;
     startup_order(&output)?;
+    Ok(())
+}
+
+fn emit_build_metadata() {
+    let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("crate directory"));
+    let git = |args: &[&str]| -> Option<String> {
+        Command::new("git")
+            .args(args)
+            .current_dir(&manifest_dir)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .filter(|s| !s.is_empty())
+    };
+    let commit = git(&["rev-parse", "--short=9", "HEAD"]).unwrap_or_else(|| "unknown".into());
+    let date = git(&["show", "-s", "--format=%cs", "HEAD"]).unwrap_or_else(|| "2026".into());
+    println!("cargo:rustc-env=FLEA_BUILD_COMMIT={commit}");
+    println!("cargo:rustc-env=FLEA_BUILD_DATE={date}");
+}
+
+fn find_windows_rc() -> Option<PathBuf> {
+    for candidate in ["rc.exe", "llvm-rc", "windres"] {
+        if Command::new(candidate)
+            .arg("/?")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok()
+        {
+            return Some(PathBuf::from(candidate));
+        }
+    }
+    let kits_root = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    if let Ok(entries) = fs::read_dir(&kits_root) {
+        let mut versions: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        versions.sort();
+        versions.reverse();
+        for ver in versions {
+            let rc = ver.join("x64").join("rc.exe");
+            if rc.is_file() {
+                return Some(rc);
+            }
+        }
+    }
+    None
+}
+
+fn embed_windows_resources(output: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return Ok(());
+    }
+    let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("crate directory"));
+    let ico = manifest_dir.join("packaging/windows/com.thisisgm.flea.ico");
+    println!("cargo:rerun-if-changed={}", ico.display());
+    if !ico.is_file() {
+        return Ok(());
+    }
+    let ico_canonical = fs::canonicalize(&ico).unwrap_or(ico);
+    let ico_rc_path = ico_canonical
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .replace('\\', "\\\\");
+    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.6.1".into());
+    let nums: Vec<u16> = pkg_ver
+        .split('.')
+        .take(3)
+        .map(|s| s.parse::<u16>().unwrap_or(0))
+        .collect();
+    let (maj, min, pat) = (
+        nums.first().copied().unwrap_or(0),
+        nums.get(1).copied().unwrap_or(6),
+        nums.get(2).copied().unwrap_or(1),
+    );
+    let rc_content = format!(
+        r#"1 ICON "{ico_rc_path}"
+
+1 VERSIONINFO
+FILEVERSION {maj},{min},{pat},0
+PRODUCTVERSION {maj},{min},{pat},0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "GM / Obuntu"
+            VALUE "FileDescription", "Flea File Manager Launcher & Backend"
+            VALUE "FileVersion", "{pkg_ver}"
+            VALUE "InternalName", "flea"
+            VALUE "LegalCopyright", "MIT, (c) 2026 GM"
+            VALUE "OriginalFilename", "flea.exe"
+            VALUE "ProductName", "Flea"
+            VALUE "ProductVersion", "{pkg_ver}"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
+"#
+    );
+    let rc_path = output.join("flea.rc");
+    let res_path = output.join("flea.res");
+    fs::write(&rc_path, rc_content)?;
+    let Some(rc_bin) = find_windows_rc() else {
+        println!("cargo:warning=flea: rc.exe not found; skipping Windows icon resource");
+        return Ok(());
+    };
+    let status = Command::new(&rc_bin)
+        .args(["/nologo", "/fo"])
+        .arg(&res_path)
+        .arg(&rc_path)
+        .status()?;
+    if !status.success() {
+        return Err(format!("rc.exe failed compiling {}", rc_path.display()).into());
+    }
+    println!("cargo:rustc-link-arg-bin=flea={}", res_path.display());
     Ok(())
 }
 
