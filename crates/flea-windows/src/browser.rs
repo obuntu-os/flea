@@ -24,6 +24,73 @@ pub struct FileEntry {
     pub is_dir: bool,
     pub is_hidden: bool,
     pub size_bytes: u64,
+    #[serde(default)]
+    pub modified_unix: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+pub struct WalkedSize {
+    pub bytes: u64,
+    pub partial: bool,
+}
+
+/// Fast, symlink/reparse-point-safe recursive folder size walker matching Flea's `DirSizes`.
+/// Caps at `max_entries` so massive directories like `C:\Windows` respond quickly with `partial: true` (`>size`).
+pub fn walk_dir_size(root: &Path, max_entries: usize) -> WalkedSize {
+    let mut stack = vec![root.to_path_buf()];
+    let mut bytes = 0u64;
+    let mut visited = 0usize;
+    let mut partial = false;
+
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            partial = true;
+            continue;
+        };
+        for item in rd.flatten() {
+            visited += 1;
+            if visited > max_entries {
+                partial = true;
+                return WalkedSize { bytes, partial };
+            }
+            let p = item.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(p);
+            } else {
+                bytes = bytes.saturating_add(meta.len());
+            }
+        }
+    }
+    WalkedSize { bytes, partial }
+}
+
+/// Formats a Unix timestamp as `YYYY-MM-DD HH:MM` (UTC/local compact form matching Flea's Modified column).
+pub fn format_date_short(ts: u64) -> String {
+    if ts == 0 {
+        return "--".into();
+    }
+    let days = (ts / 86_400) as i64;
+    let rem = (ts % 86_400) as u32;
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    // Civil date from days since 1970-01-01 (Howard Hinnant algorithm)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02} {hh:02}:{mm:02}")
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -264,12 +331,19 @@ pub fn list_directory(dir: &Path, show_hidden: bool) -> Vec<FileEntry> {
         } else {
             meta.as_ref().map_or(0, |m| m.len())
         };
+        let modified_unix = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         entries.push(FileEntry {
             name,
             path,
             is_dir,
             is_hidden,
             size_bytes,
+            modified_unix,
         });
     }
     entries.sort_by(|a, b| {

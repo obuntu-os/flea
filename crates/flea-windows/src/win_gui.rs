@@ -11,19 +11,22 @@
 //! - Native right-click context menu with live Flea Protocol v1 `menu-action` plugins
 //! - Settings > Plugins drawer (`Ctrl+,`) to inspect & toggle Flea plugins live
 
-use crate::browser::{format_size, list_directory, BrowserState, FileEntry};
+use crate::browser::{
+    format_date_short, format_size, list_directory, walk_dir_size, BrowserState, FileEntry,
+    WalkedSize,
+};
 use crate::compat::{
     disable_flea_plugin, enable_flea_plugin, flea_plugins_dir, list_flea_plugins, load_flea_tags,
     load_flea_theme, menu_action_matches, query_flea_rail_section, run_flea_menu_action,
     save_flea_tags, FleaConfig, FleaInstalledPlugin, FleaRailRow, FleaViewMode, FLEA_TAG_COLORS,
 };
 use crate::compat::{flea_config_dir, hex_to_colorref, on_color, Theme};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{mpsc, Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -208,6 +211,65 @@ impl GuiApp {
 
 static APP: OnceLock<Mutex<GuiApp>> = OnceLock::new();
 static RAIL_CACHE: OnceLock<Mutex<Vec<RailSectionData>>> = OnceLock::new();
+static DIR_SIZES: OnceLock<Mutex<HashMap<PathBuf, WalkedSize>>> = OnceLock::new();
+static DIR_QUEUED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+static DIR_TX: OnceLock<Mutex<mpsc::Sender<PathBuf>>> = OnceLock::new();
+
+fn start_dir_size_worker() {
+    let cache = DIR_SIZES.get_or_init(|| Mutex::new(HashMap::new()));
+    let _ = DIR_QUEUED.get_or_init(|| Mutex::new(HashSet::new()));
+    let (tx, rx) = mpsc::channel::<PathBuf>();
+    let _ = DIR_TX.set(Mutex::new(tx));
+    let _ = cache;
+    std::thread::spawn(move || {
+        while let Ok(path) = rx.recv() {
+            let walked = walk_dir_size(&path, 35_000);
+            if let Some(m) = DIR_SIZES.get() {
+                if let Ok(mut map) = m.lock() {
+                    map.insert(path, walked);
+                }
+            }
+        }
+    });
+}
+
+fn request_dir_size(path: &Path) -> Option<WalkedSize> {
+    if let Some(m) = DIR_SIZES.get() {
+        if let Ok(map) = m.lock() {
+            if let Some(&sz) = map.get(path) {
+                return Some(sz);
+            }
+        }
+    }
+    if let Some(q) = DIR_QUEUED.get() {
+        if let Ok(mut set) = q.lock() {
+            if set.insert(path.to_path_buf()) {
+                if let Some(tx_m) = DIR_TX.get() {
+                    if let Ok(tx) = tx_m.lock() {
+                        let _ = tx.send(path.to_path_buf());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn pick_installed_font(preferred: &str, fallback: &str) -> String {
+    if let Ok(la) = std::env::var("LOCALAPPDATA") {
+        let dir = PathBuf::from(la).join(r"Microsoft\Windows\Fonts");
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            let key = preferred.replace(' ', "").to_ascii_lowercase();
+            for e in rd.flatten() {
+                let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+                if n.contains(&key) {
+                    return preferred.to_string();
+                }
+            }
+        }
+    }
+    fallback.to_string()
+}
 
 fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
@@ -798,8 +860,62 @@ fn draw_pane_entries(
         return;
     }
 
-    // List (or Dual-pane list, or active column in Columns view)
-    let visible_rows = ((area.bottom - area.top - 8) / ROW_H).max(1) as usize;
+    // List (or Dual-pane list, or active column in Columns view) — exact Flea columns: Name | Size | Modified
+    let hdr_h = 24;
+    let show_date = (area.right - area.left) >= 420;
+    let date_w = if show_date { 116 } else { 0 };
+    let size_w = 84;
+    let hdr_rc = RECT {
+        left: area.left + 6,
+        top: area.top + 2,
+        right: area.right - 6,
+        bottom: area.top + 2 + hdr_h,
+    };
+    unsafe {
+        let hbg = CreateSolidBrush(hex_to_colorref(&c.surface));
+        FillRect(hdc, &hdr_rc, hbg);
+        DeleteObject(hbg as _);
+        let pen = CreatePen(PS_SOLID as i32, 1, hex_to_colorref(&c.border));
+        let old_p = SelectObject(hdc, pen as _);
+        MoveToEx(hdc, hdr_rc.left, hdr_rc.bottom - 1, std::ptr::null_mut());
+        LineTo(hdc, hdr_rc.right, hdr_rc.bottom - 1);
+        SelectObject(hdc, old_p);
+        DeleteObject(pen as _);
+
+        SelectObject(hdc, font_sm as _);
+        SetTextColor(hdc, hex_to_colorref(&c.muted));
+        let mut h_name = RECT {
+            left: hdr_rc.left + 30,
+            top: hdr_rc.top,
+            right: hdr_rc.right - date_w - size_w - 14,
+            bottom: hdr_rc.bottom,
+        };
+        let nw = to_wide("Name");
+        DrawTextW(hdc, nw.as_ptr(), -1, &mut h_name, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+        let mut h_size = RECT {
+            left: hdr_rc.right - date_w - size_w - 8,
+            top: hdr_rc.top,
+            right: hdr_rc.right - date_w - 10,
+            bottom: hdr_rc.bottom,
+        };
+        let sw = to_wide("Size");
+        DrawTextW(hdc, sw.as_ptr(), -1, &mut h_size, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+        if show_date {
+            let mut h_mod = RECT {
+                left: hdr_rc.right - date_w - 4,
+                top: hdr_rc.top,
+                right: hdr_rc.right - 8,
+                bottom: hdr_rc.bottom,
+            };
+            let mw = to_wide("Modified");
+            DrawTextW(hdc, mw.as_ptr(), -1, &mut h_mod, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
+    }
+
+    let list_top = hdr_rc.bottom + 2;
+    let visible_rows = ((area.bottom - list_top - 4) / ROW_H).max(1) as usize;
     let mut scroll = scroll_init;
     if selected >= scroll + visible_rows {
         scroll = selected + 1 - visible_rows;
@@ -810,7 +926,7 @@ fn draw_pane_entries(
         }
     }
 
-    let mut ly = area.top + 4;
+    let mut ly = list_top;
     for (offset, entry) in entries.iter().skip(scroll).take(visible_rows).enumerate() {
         let idx = scroll + offset;
         let sel = is_active_pane && idx == selected;
@@ -822,12 +938,12 @@ fn draw_pane_entries(
         };
         let hovered = point_in(app.hover_x, app.hover_y, &rrc);
         let row_bg = if sel {
-            fill_round_rect(hdc, &rrc, 5, &c.surface, Some(&c.accent));
-            // 2px left accent bar (Obuntu signature)
+            fill_round_rect(hdc, &rrc, 5, &c.surface, None);
+            // Clean 2px left accent bar (Obuntu / Flea signature)
             let bar = RECT {
                 left: rrc.left,
                 top: rrc.top + 3,
-                right: rrc.left + 3,
+                right: rrc.left + 2,
                 bottom: rrc.bottom - 3,
             };
             unsafe {
@@ -860,16 +976,25 @@ fn draw_pane_entries(
             }
         }
 
+        // Exact Flea Row.qml sizeText(): file bytes, folder walked size (or `>` partial), or `·` while walking
+        let size_label = if entry.is_dir {
+            match request_dir_size(&entry.path) {
+                None => "\u{00B7}".to_string(),
+                Some(ws) if ws.partial && ws.bytes == 0 => "--".to_string(),
+                Some(ws) if ws.partial => format!(">{}", format_size(ws.bytes)),
+                Some(ws) => format_size(ws.bytes),
+            }
+        } else {
+            format_size(entry.size_bytes)
+        };
+
         unsafe {
             SelectObject(hdc, font_ui as _);
-            SetTextColor(
-                hdc,
-                hex_to_colorref(if sel || entry.is_dir { &c.fg } else { &c.fg }),
-            );
+            SetTextColor(hdc, hex_to_colorref(&c.fg));
             let mut nrc = RECT {
                 left: text_left,
                 top: rrc.top,
-                right: rrc.right - 78,
+                right: rrc.right - date_w - size_w - 14,
                 bottom: rrc.bottom,
             };
             let nw = to_wide(&entry.name);
@@ -881,21 +1006,39 @@ fn draw_pane_entries(
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
 
-            if !entry.is_dir {
-                SelectObject(hdc, font_sm as _);
-                SetTextColor(hdc, hex_to_colorref(&c.muted));
-                let mut src = RECT {
-                    left: rrc.right - 74,
+            SelectObject(hdc, font_sm as _);
+            SetTextColor(
+                hdc,
+                hex_to_colorref(if sel { &c.fg } else { &c.muted }),
+            );
+            let mut src = RECT {
+                left: rrc.right - date_w - size_w - 8,
+                top: rrc.top,
+                right: rrc.right - date_w - 10,
+                bottom: rrc.bottom,
+            };
+            let sw = to_wide(&size_label);
+            DrawTextW(
+                hdc,
+                sw.as_ptr(),
+                -1,
+                &mut src,
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+
+            if show_date {
+                let mut mrc = RECT {
+                    left: rrc.right - date_w - 4,
                     top: rrc.top,
                     right: rrc.right - 8,
                     bottom: rrc.bottom,
                 };
-                let sw = to_wide(&format_size(entry.size_bytes));
+                let mw = to_wide(&format_date_short(entry.modified_unix));
                 DrawTextW(
                     hdc,
-                    sw.as_ptr(),
+                    mw.as_ptr(),
                     -1,
-                    &mut src,
+                    &mut mrc,
                     DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
             }
@@ -1955,8 +2098,9 @@ pub fn run(start_dir: PathBuf) -> Result<(), String> {
     let theme = load_flea_theme();
     let fdir = flea_config_dir();
     let fcfg = FleaConfig::load_or_default(&fdir);
-    let ui_font = "Segoe UI".to_string();
-    let mono_font = "Consolas".to_string();
+    let ui_font = pick_installed_font("Inter", "Segoe UI");
+    let mono_font = pick_installed_font("JetBrains Mono", "Consolas");
+    start_dir_size_worker();
 
     let tab0 = FleaTab::new(start_dir.clone(), fcfg.show_hidden, fcfg.show_preview);
     let title = format!("Flea — {}", tab0.browser.cwd.display());
@@ -2054,7 +2198,7 @@ pub fn run(start_dir: PathBuf) -> Result<(), String> {
             &text as *const u32 as *const _,
             std::mem::size_of::<u32>() as u32,
         );
-        SetTimer(hwnd, TIMER_FLEA_REFRESH, 2000, None);
+        SetTimer(hwnd, TIMER_FLEA_REFRESH, 400, None);
         ShowWindow(hwnd, SW_SHOW);
     }
 
