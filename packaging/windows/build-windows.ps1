@@ -23,6 +23,7 @@ try {
 New-Item -ItemType Directory -Force -Path $OutPath | Out-Null
 Copy-Item (Join-Path $TargetDir "release\flea.exe") $OutPath -Force
 Copy-Item (Join-Path $TargetDir "release\flea-gui.exe") $OutPath -Force
+Copy-Item (Join-Path $RepoRoot "crates\flea-gui\flea-gui.exe.manifest") (Join-Path $OutPath "flea-gui.exe.manifest") -Force
 Copy-Item (Join-Path $RepoRoot "LICENSE") $OutPath -Force
 
 $pluginsDst = Join-Path $OutPath "plugins"
