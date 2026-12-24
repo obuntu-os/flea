@@ -78,10 +78,20 @@ strip = true
 codegen-units = 1
 
 [profile.release.package.flea-gui]
-opt-level = "s"
+opt-level = 3
 
 [profile.release.package."*"]
 opt-level = "s"
+
+# Keep Windows GPUI D3D11 + Win32 platform hot paths at full speed (matching Linux gpui_renderer_wgpu)
+[profile.release.package.gpui]
+opt-level = 3
+
+[profile.release.package.gpui_platform_windows]
+opt-level = 3
+
+[profile.release.package.gpui_renderer_d3d11]
+opt-level = 3
 
 # Keep the search and sort paths at the workspace's speed setting.
 [profile.release.package.regex]
