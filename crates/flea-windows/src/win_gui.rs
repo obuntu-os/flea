@@ -1989,7 +1989,7 @@ pub fn run(start_dir: PathBuf) -> Result<(), String> {
     }));
     spawn_rail_plugin_worker();
 
-    let class_name = to_wide("ObuntuWinFilesClass");
+    let class_name = to_wide("FleaWindowClass");
     let wc = WNDCLASSW {
         lpfnWndProc: Some(wnd_proc),
         lpszClassName: class_name.as_ptr(),
@@ -2015,7 +2015,7 @@ pub fn run(start_dir: PathBuf) -> Result<(), String> {
         )
     };
     if hwnd.is_null() {
-        return Err("CreateWindowExW for obuntu-win-files failed".into());
+        return Err("CreateWindowExW for flea-gui failed".into());
     }
 
     let dark: BOOL = if theme.is_light { 0 } else { 1 };
