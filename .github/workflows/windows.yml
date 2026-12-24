@@ -2,7 +2,7 @@ name: Windows Native Layer (real flea.exe + GPUI D3D11 flea-gui.exe)
 
 on:
   push:
-    branches: [feat/windows-layer, main]
+    branches: [master]
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
