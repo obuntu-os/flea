@@ -7,6 +7,7 @@ const THRESHOLD_BYTES: i32 = 131072;
 const M_ARENA_MAX: i32 = -8;
 
 // std already links the system libc, so its two symbols are declared here rather than taking a crate.
+#[cfg(unix)]
 unsafe extern "C" {
     fn mallopt(param: i32, value: i32) -> i32;
     fn malloc_trim(pad: usize) -> i32;
@@ -14,8 +15,11 @@ unsafe extern "C" {
 
 // Setting M_MMAP_THRESHOLD, M_TRIM_THRESHOLD or M_MMAP_MAX sets glibc's one no_dyn_threshold flag, so this stops the mmap ratchet that doubles the backend on a second large listing and freezes trim_threshold with it, the favourable direction; see AGENTS.md "The listing arena returns to the OS".
 pub fn pin_mmap_threshold() {
-    // corner: glibc 2.44 answers 1 for every parameter number here, including undefined ones, so there is no failure to report; see AGENTS.md.
-    let _ = unsafe { mallopt(M_MMAP_THRESHOLD, THRESHOLD_BYTES) };
+    #[cfg(unix)]
+    {
+        // corner: glibc 2.44 answers 1 for every parameter number here, including undefined ones, so there is no failure to report; see AGENTS.md.
+        let _ = unsafe { mallopt(M_MMAP_THRESHOLD, THRESHOLD_BYTES) };
+    }
 }
 
 // Each glibc arena a helper thread opens keeps its pages after the thread ends; one arena serves a process with few threads.
@@ -25,8 +29,13 @@ pub fn one_arena() {
 
 /// Limit glibc arenas before starting threads that would create them.
 pub fn cap_arenas(max: i32) {
-    // corner: as above, glibc answers 1 whatever the parameter, so there is no failure to report.
-    let _ = unsafe { mallopt(M_ARENA_MAX, max.max(1)) };
+    #[cfg(unix)]
+    {
+        // corner: as above, glibc answers 1 whatever the parameter, so there is no failure to report.
+        let _ = unsafe { mallopt(M_ARENA_MAX, max.max(1)) };
+    }
+    #[cfg(not(unix))]
+    let _ = max;
 }
 
 // With one arena, the blocks a picture's encoding freed stay inside [heap] below live ones; malloc_trim(3) returns their pages.
@@ -36,6 +45,7 @@ pub fn give_back() {
             probe();
         }
     });
+    #[cfg(unix)]
     let _ = unsafe { malloc_trim(0) };
 }
 
