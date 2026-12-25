@@ -17,8 +17,8 @@ rust-version = "1.100.1"
 [workspace.dependencies]
 # Keep every fork revision together here; members inherit these declarations.
 # obuntu-os/gpui-omarchy keeps Linux Wayland/X11 identical and restores upstream gpui v0.3.0 Windows (D3D11 + DirectWrite) support.
-gpui = { git = "https://github.com/obuntu-os/gpui-omarchy", rev = "dee8f27f28ca663e98c8f8f9789feedda867b36a", default-features = false }
-gpui_platform = { git = "https://github.com/obuntu-os/gpui-omarchy", rev = "dee8f27f28ca663e98c8f8f9789feedda867b36a", default-features = false }
+gpui = { git = "https://github.com/obuntu-os/gpui-omarchy", rev = "f307acd9aa11218292c554e4eacbb3d99f7a72b3", default-features = false }
+gpui_platform = { git = "https://github.com/obuntu-os/gpui-omarchy", rev = "f307acd9aa11218292c554e4eacbb3d99f7a72b3", default-features = false }
 
 [lib]
 path = "src/lib.rs"
@@ -45,8 +45,10 @@ libc = "=0.2.191"
 rustix = { version = "=1.1.6", default-features = false, features = ["std", "fs"] }
 
 [target.'cfg(windows)'.dependencies]
+png = "0.18.1"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",

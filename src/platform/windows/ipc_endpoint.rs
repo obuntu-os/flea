@@ -3,6 +3,10 @@ use std::fs;
 use std::io;
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+use windows_sys::Win32::System::Threading::{
+    GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 
 const PICKER: &str = "picker-";
 
@@ -27,8 +31,8 @@ pub fn runtime() -> io::Result<PathBuf> {
     let dir = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
-        .join("Obuntu")
-        .join("flea-ipc");
+        .join("flea")
+        .join("ipc");
     fs::create_dir_all(&dir)?;
     Ok(dir)
 }
@@ -43,11 +47,38 @@ pub fn directory(root: &Path) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-pub fn alive(_pid: u32) -> bool {
-    true
+pub fn alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(handle, &mut code) != 0;
+        CloseHandle(handle);
+        ok && code == (STILL_ACTIVE as u32)
+    }
 }
 
-pub fn prune(_directory: &Path) -> io::Result<()> {
+pub fn prune(directory: &Path) -> io::Result<()> {
+    let Ok(rd) = fs::read_dir(directory) else {
+        return Ok(());
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".sock") {
+            continue;
+        }
+        let stem = name.trim_end_matches(".sock").trim_start_matches(PICKER);
+        if let Ok(pid) = stem.parse::<u32>() {
+            if !alive(pid) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
     Ok(())
 }
 

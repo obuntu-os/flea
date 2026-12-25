@@ -79,10 +79,40 @@ pub(crate) fn warm_calls() -> usize {
 }
 
 pub fn picture(
-    _file: &File,
-    _ask: art::Ask,
+    file: &File,
+    ask: art::Ask,
 ) -> Option<crate::g2::doc_preview::markdown::drawn::Drawn> {
-    None
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    file.try_clone()
+        .ok()?
+        .take(art::MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() || bytes.len() as u64 > art::MAX_FILE_BYTES {
+        return None;
+    }
+    let img = image::load_from_memory(&bytes).ok()?;
+    let (nat_w, nat_h) = (img.width().max(1), img.height().max(1));
+    let cap_pixels = u64::from(ask.pixels.max(1));
+    let total = u64::from(nat_w) * u64::from(nat_h);
+    let resized = if total > cap_pixels || nat_w > art::MAX_EDGE || nat_h > art::MAX_EDGE {
+        let ratio = (cap_pixels as f64 / total as f64).sqrt().min(1.0);
+        let tw = ((nat_w as f64 * ratio).round() as u32).clamp(1, art::MAX_EDGE);
+        let th = ((nat_h as f64 * ratio).round() as u32).clamp(1, art::MAX_EDGE);
+        img.thumbnail(tw, th)
+    } else {
+        img
+    };
+    let mut rgba = resized.to_rgba8();
+    for px in rgba.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    let frame = image::Frame::new(rgba);
+    Some((
+        Arc::new(RenderImage::new(vec![frame])),
+        (nat_w as f32, nat_h as f32),
+    ))
 }
 
 pub fn decode(
@@ -94,7 +124,11 @@ pub fn decode(
     if !current() {
         return Err(RasterRefusal::Unreadable);
     }
-    let bytes = std::fs::read(path).map_err(|_| RasterRefusal::Unreadable)?;
+    let real_path = path
+        .to_str()
+        .map(flea::bytename::view)
+        .unwrap_or(std::borrow::Cow::Borrowed(path));
+    let bytes = std::fs::read(real_path.as_ref()).map_err(|_| RasterRefusal::Unreadable)?;
     if bytes.len() > 64 * 1024 * 1024 {
         return Err(RasterRefusal::TooLarge);
     }

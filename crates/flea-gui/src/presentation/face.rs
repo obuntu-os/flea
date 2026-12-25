@@ -120,7 +120,20 @@ pub(super) fn probe_within(mut command: Command, deadline: Duration) -> io::Resu
     {
         capture(spawn(&mut command)?, deadline, 4096)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let _ = (&mut command, deadline);
+        let has_cascadia = std::env::var_os("SystemRoot").is_some_and(|root| {
+            let fonts = std::path::PathBuf::from(root).join("Fonts");
+            fonts.join("CascadiaMono.ttf").is_file() || fonts.join("CascadiaCode.ttf").is_file()
+        });
+        Ok(if has_cascadia {
+            "Cascadia Mono".to_string()
+        } else {
+            "Consolas".to_string()
+        })
+    }
+    #[cfg(all(not(unix), not(windows)))]
     {
         let _ = (&mut command, deadline);
         Ok("JetBrains Mono".to_string())
