@@ -34,9 +34,14 @@ pub(super) fn write(
         Some(op) => ("--favourites", op),
         None => ("--ui-state", &patch),
     };
-    let output = Command::new(binary)
-        .args([mode, flea::jsondoc::render(value).trim_end()])
-        .output();
+    let mut cmd = Command::new(binary);
+    cmd.args([mode, flea::jsondoc::render(value).trim_end()]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let output = cmd.output();
     let rename = operation
         .as_ref()
         .is_some_and(|op| op.get("op").and_then(Json::as_str) == Some("rename"));

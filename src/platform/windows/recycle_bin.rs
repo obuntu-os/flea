@@ -542,4 +542,33 @@ impl RecycleBinState {
             _ => format!(r#"{{"t":"trashbrowse","id":{id},"op":"{op}","ok":true}}"#),
         }
     }
+
+    /// Restores the most recently deleted Recycle Bin item matching `original_win` (used by Undo).
+    pub fn restore_by_original_path(&mut self, original_win: &Path) -> bool {
+        self.items = scan_recycle_bin();
+        let wanted = original_win.to_string_lossy().to_ascii_lowercase();
+        let Some(item) = self
+            .items
+            .iter()
+            .find(|it| it.original_win.to_string_lossy().to_ascii_lowercase() == wanted)
+            .cloned()
+        else {
+            return false;
+        };
+        if let Some(parent) = item.original_win.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let dst = unique_restore_target(&item.original_win);
+        let moved: std::io::Result<()> = fs::rename(&item.data_path, &dst).or_else(|_| {
+            fast_fs::copy_tree_fast(&item.data_path, &dst)?;
+            fast_fs::delete_paths_fast(&[item.data_path.clone()]);
+            Ok(())
+        });
+        if moved.is_ok() {
+            let _ = fs::remove_file(&item.info_path);
+            self.items = scan_recycle_bin();
+            return true;
+        }
+        false
+    }
 }

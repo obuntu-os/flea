@@ -3,19 +3,29 @@
 //! (zero separate UI — 100% real `crates/flea-gui` on top of D3D11 + DirectWrite!).
 
 #[path = "platform/windows/archive.rs"]
-mod archive;
+pub(crate) mod archive;
+#[path = "platform/windows/clip_image.rs"]
+mod clip_image;
 #[path = "platform/windows/code_preview.rs"]
 mod code_preview;
 #[path = "platform/windows/fast_fs.rs"]
 pub(crate) mod fast_fs;
+#[path = "platform/windows/git.rs"]
+mod git;
 #[path = "platform/windows/menu_actions.rs"]
 mod menu_actions;
+#[path = "platform/windows/meta_probe.rs"]
+mod meta_probe;
+#[path = "platform/windows/print_actions.rs"]
+mod print_actions;
 #[path = "platform/windows/recycle_bin.rs"]
-mod recycle_bin;
+pub(crate) mod recycle_bin;
 #[path = "platform/windows/search.rs"]
 mod search;
 #[path = "platform/windows/thumbs.rs"]
 mod thumbs;
+#[path = "platform/windows/undo.rs"]
+pub(crate) mod undo;
 
 use flea::json::escape;
 use flea::jsondoc::{self, Json};
@@ -938,6 +948,33 @@ impl Drop for DirWatcher {
     }
 }
 
+struct TrackedJob {
+    id: u64,
+    kind: String,
+    head: String,
+    file: String,
+    done: usize,
+    total: usize,
+    state: &'static str,
+    undo: bool,
+}
+
+impl TrackedJob {
+    fn json(&self) -> String {
+        format!(
+            r#"{{"id":{},"kind":"{}","head":"{}","file":"{}","done":{},"total":{},"bytes":0,"totalBytes":0,"itemBytes":0,"rate":0,"left":null,"state":"{}","reason":"","output":[],"undo":{},"cancelled":false}}"#,
+            self.id,
+            escape(&self.kind),
+            escape(&self.head),
+            escape(&self.file),
+            self.done,
+            self.total,
+            self.state,
+            self.undo
+        )
+    }
+}
+
 struct BackendState {
     path: String,
     win_dir: Option<PathBuf>,
@@ -958,6 +995,9 @@ struct BackendState {
     search: Option<search::SearchSession>,
     prev_search_names: Vec<String>,
     menu: menu_actions::MenuActionState,
+    undo: undo::UndoJournal,
+    git: git::GitState,
+    jobs: Vec<TrackedJob>,
     next_job_id: u64,
 }
 
@@ -985,7 +1025,31 @@ impl BackendState {
             search: None,
             prev_search_names: Vec::new(),
             menu: menu_actions::MenuActionState::default(),
+            undo: undo::UndoJournal::default(),
+            git: git::GitState::default(),
+            jobs: Vec::new(),
             next_job_id: 1,
+        }
+    }
+
+    fn record_job(&mut self, job: TrackedJob) -> String {
+        let line = format!(r#"{{"t":"job","job":{},"unfinished":0}}"#, job.json());
+        if let Some(existing) = self.jobs.iter_mut().find(|j| j.id == job.id) {
+            *existing = job;
+        } else {
+            self.jobs.push(job);
+            if self.jobs.len() > 32 {
+                self.jobs.remove(0);
+            }
+        }
+        line
+    }
+
+    fn reload_current(&mut self, writer: &Arc<Mutex<io::Stdout>>) {
+        if let Ok(entries) = read_dir_entries(&self.path, self.hidden) {
+            self.all_rows = entries;
+            self.apply_sort_and_filter();
+            self.emit_listing(writer, 120, None, None);
         }
     }
 
@@ -1195,13 +1259,13 @@ fn run_backend() -> i32 {
                 write_line(&writer, &rows_line);
             }
             "sort" => {
-                if let Some(ord) = json_str(&doc, "order") {
+                if let Some(ord) = json_str(&doc, "by").or_else(|| json_str(&doc, "order")) {
                     state.sort_by = SortBy::parse(ord);
                 }
                 if let Some(d) = json_bool(&doc, "desc") {
                     state.desc = d;
                 }
-                if let Some(df) = json_bool(&doc, "dirsFirst") {
+                if let Some(df) = json_bool(&doc, "foldersFirst").or_else(|| json_bool(&doc, "dirsFirst")) {
                     state.dirs_first = df;
                 }
                 if let Some(h) = json_bool(&doc, "hidden") {
@@ -1216,6 +1280,43 @@ fn run_backend() -> i32 {
                 let gen_num = json_u64(&doc, "gen");
                 state.apply_sort_and_filter();
                 state.emit_listing(&writer, first, gen_num, None);
+            }
+            "listpaths" => {
+                let first = json_u64(&doc, "first").unwrap_or(120) as usize;
+                let mut rows = Vec::new();
+                if let Some(Json::Arr(arr)) = doc.get("paths") {
+                    for item in arr {
+                        let Some(p_str) = item.as_str() else { continue };
+                        let Some(wp) = flea_to_win(p_str) else { continue };
+                        let Ok(meta) = fs::symlink_metadata(&wp) else { continue };
+                        let dir = meta.is_dir();
+                        let size = if dir { 0 } else { meta.len() };
+                        let mtime = meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        let leaf = wp
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(p_str);
+                        let (icon, kind) = classify_icon_and_kind(leaf, dir);
+                        rows.push(RowEntry {
+                            name: win_to_flea(&wp),
+                            dir,
+                            size,
+                            mtime,
+                            icon,
+                            kind,
+                        });
+                    }
+                }
+                state.search = None;
+                state.thumbs.reset();
+                state.all_rows = rows;
+                state.visible = (0..state.all_rows.len()).collect();
+                state.emit_listing(&writer, first, None, None);
             }
             "filter" => {
                 let started = Instant::now();
@@ -1334,6 +1435,7 @@ fn run_backend() -> i32 {
                     state.thumbs.submit(thumbs::ThumbJob {
                         generation,
                         row: row_idx,
+                        trash_id: None,
                         win_path,
                         mtime: row.mtime,
                         size: row.size,
@@ -1342,6 +1444,44 @@ fn run_backend() -> i32 {
                         tag: tag.clone(),
                         started,
                     });
+                }
+            }
+            "trashthumbcancel" => {}
+            "trashthumb" => {
+                let id = json_u64(&doc, "id").unwrap_or(0) as usize;
+                let cache_only = json_bool(&doc, "cacheOnly").unwrap_or(false);
+                let original = json_str(&doc, "original").unwrap_or("");
+                let raw_path = json_str(&doc, "path").unwrap_or("");
+                let data_path = raw_path
+                    .strip_prefix("trash://")
+                    .unwrap_or(raw_path);
+                let leaf = original.rsplit('/').next().unwrap_or(original);
+                if !thumbs::ThumbPool::is_thumbnailable_name(leaf) {
+                    write_line(&writer, &thumbs::format_trashthumbed(id, ""));
+                } else if let Some(wp) = flea_to_win(data_path) {
+                    if let Ok(meta) = fs::metadata(&wp) {
+                        if meta.is_file() {
+                            let mtime = json_u64(&doc, "mtime").unwrap_or(0) as i64;
+                            state.thumbs.submit(thumbs::ThumbJob {
+                                generation: state.thumbs.current_gen(),
+                                row: id,
+                                trash_id: Some(id),
+                                win_path: wp,
+                                mtime,
+                                size: meta.len(),
+                                cache_only,
+                                refresh: false,
+                                tag: None,
+                                started: Instant::now(),
+                            });
+                        } else {
+                            write_line(&writer, &thumbs::format_trashthumbed(id, ""));
+                        }
+                    } else {
+                        write_line(&writer, &thumbs::format_trashthumbed(id, ""));
+                    }
+                } else {
+                    write_line(&writer, &thumbs::format_trashthumbed(id, ""));
                 }
             }
             "searchopen" => {
@@ -1609,11 +1749,26 @@ fn run_backend() -> i32 {
             }
             "duplicate" => {
                 if let Some(src) = json_str(&doc, "path").and_then(flea_to_win) {
-                    let _ = duplicate_path(&src);
-                    if let Ok(entries) = read_dir_entries(&state.path, state.hidden) {
-                        state.all_rows = entries;
-                        state.apply_sort_and_filter();
-                        state.emit_listing(&writer, 120, None, None);
+                    match duplicate_path(&src) {
+                        Ok(dst) => {
+                            let flea_dst = win_to_flea(&dst);
+                            state.undo.record("duplicate", vec![undo::UndoStep::Created { path: dst }]);
+                            write_line(
+                                &writer,
+                                &format!(r#"{{"t":"duplicated","ok":true,"path":"{}"}}"#, escape(&flea_dst)),
+                            );
+                            state.reload_current(&writer);
+                        }
+                        Err(err) => {
+                            write_line(
+                                &writer,
+                                &format!(
+                                    r#"{{"t":"error","where":"duplicate","path":"{}","msg":"{}","mode":0}}"#,
+                                    escape(&win_to_flea(&src)),
+                                    escape(&err.to_string())
+                                ),
+                            );
+                        }
                     }
                 }
             }
@@ -1650,97 +1805,353 @@ fn run_backend() -> i32 {
             }
             "meta" => {
                 let row_idx = json_u64(&doc, "row").unwrap_or(0) as usize;
+                let token = json_u64(&doc, "token").unwrap_or(0);
+                let want_archive = json_bool(&doc, "archive").unwrap_or(false);
+                let want_text = json_bool(&doc, "text").unwrap_or(true);
                 let owner = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
-                let mut entries_cnt = 0usize;
-                let mut names_json = Vec::new();
-                let mut lines_cnt = 0usize;
+                let mut details = meta_probe::MetaDetails::default();
                 if let (Some(r), Some(full_win)) = (state.visible_row(row_idx), state.visible_win_path(row_idx)) {
+                    if let Some((target, target_dir)) = meta_probe::probe_symlink(&full_win) {
+                        details.target = target;
+                        details.target_dir = target_dir;
+                    }
                     if r.dir {
                         if let Ok(sub) = read_dir_entries(&win_to_flea(&full_win), state.hidden) {
-                            entries_cnt = sub.len();
+                            details.entries = sub.len();
                             for item in sub.iter().take(24) {
-                                names_json.push(format!(
+                                details.names_json.push(format!(
                                     r#"{{"n":"{}","d":{}}}"#,
                                     escape(&item.name),
                                     item.dir
                                 ));
                             }
                         }
-                    } else if r.size <= 512 * 1024 {
-                        if let Ok(text) = fs::read_to_string(&full_win) {
-                            lines_cnt = text.lines().count();
+                    } else {
+                        if let Some((w, h)) = meta_probe::sniff_image_dimensions(&full_win) {
+                            details.w = w;
+                            details.h = h;
+                        } else if want_archive && meta_probe::is_archive_name(&r.name) {
+                            match meta_probe::probe_archive(&full_win) {
+                                Ok((cnt, names)) => {
+                                    details.entries = cnt;
+                                    details.names_json = names;
+                                }
+                                Err(()) => {
+                                    details.afailed = true;
+                                }
+                            }
+                        } else if want_text && r.size <= 512 * 1024 {
+                            if let Ok(text) = fs::read_to_string(&full_win) {
+                                details.lines = text.lines().count();
+                            }
                         }
                     }
                 }
                 write_line(
                     &writer,
                     &format!(
-                        r#"{{"t":"meta","row":{row_idx},"w":0,"h":0,"orient":1,"ms":0,"rate":0,"entries":{entries_cnt},"unpacked":0,"afailed":false,"names":[{}],"lines":{lines_cnt},"partial":false,"lfailed":false,"frames":0,"photo":null,"target":"","targetdir":false,"raw":null,"owner":"{}"}}"#,
-                        names_json.join(","),
+                        r#"{{"t":"meta","row":{row_idx},"token":{token},"w":{},"h":{},"orient":1,"ms":0,"rate":0,"entries":{},"unpacked":0,"afailed":{},"names":[{}],"lines":{},"partial":false,"lfailed":false,"frames":0,"photo":null,"target":"{}","targetdir":{},"raw":null,"owner":"{}"}}"#,
+                        details.w,
+                        details.h,
+                        details.entries,
+                        details.afailed,
+                        details.names_json.join(","),
+                        details.lines,
+                        escape(&details.target),
+                        details.target_dir,
                         escape(&owner)
                     ),
                 );
             }
+            "owner" => {
+                let row_idx = json_u64(&doc, "row").unwrap_or(0);
+                let token = json_u64(&doc, "token").unwrap_or(0);
+                let owner = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
+                write_line(
+                    &writer,
+                    &format!(
+                        r#"{{"t":"owner","row":{row_idx},"token":{token},"owner":"{}"}}"#,
+                        escape(&owner)
+                    ),
+                );
+            }
+            "shebang" => {
+                let id = json_u64(&doc, "id").unwrap_or(0);
+                write_line(&writer, &format!(r#"{{"t":"shebang","id":{id},"executable":false,"shebang":""}}"#));
+            }
+            "devs" => {
+                let id = json_u64(&doc, "id");
+                let mut pairs = Vec::new();
+                if let Some(Json::Arr(arr)) = doc.get("paths") {
+                    for p in arr {
+                        let Some(ps) = p.as_str() else { continue };
+                        let dev_id: u64 = flea_to_win(ps)
+                            .and_then(|wp| {
+                                let s = wp.to_string_lossy();
+                                let b = s.as_bytes();
+                                if b.len() >= 2 && b[1] == b':' {
+                                    Some(u64::from(b[0].to_ascii_uppercase()))
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        pairs.push(format!(r#""{}":{dev_id}"#, escape(ps)));
+                    }
+                }
+                let id_part = id.map(|i| format!(r#","id":{i}"#)).unwrap_or_default();
+                write_line(&writer, &format!(r#"{{"t":"devs","devs":{{{}}}{id_part}}}"#, pairs.join(",")));
+            }
+            "locate" => {
+                if let Some(p_str) = json_str(&doc, "path") {
+                    let target_lower = p_str.replace('\\', "/").to_ascii_lowercase();
+                    let found_idx = (0..state.visible.len()).find(|&idx| {
+                        state
+                            .visible_win_path(idx)
+                            .is_some_and(|wp| win_to_flea(&wp).to_ascii_lowercase() == target_lower)
+                    });
+                    let idx_json = found_idx
+                        .map(|i| i.to_string())
+                        .unwrap_or_else(|| "-1".into());
+                    write_line(
+                        &writer,
+                        &format!(
+                            r#"{{"t":"located","directory":"{}","path":"{}","index":{idx_json}}}"#,
+                            escape(&state.path),
+                            escape(p_str)
+                        ),
+                    );
+                } else {
+                    let id = json_u64(&doc, "id").unwrap_or(0);
+                    let transfer_id = json_u64(&doc, "transferId").unwrap_or(0);
+                    let mut matches = Vec::new();
+                    if let Some(Json::Arr(arr)) = doc.get("paths") {
+                        for p in arr {
+                            let Some(ps) = p.as_str() else { continue };
+                            let target_lower = ps.replace('\\', "/").to_ascii_lowercase();
+                            if let Some(idx) = (0..state.visible.len()).find(|&i| {
+                                state
+                                    .visible_win_path(i)
+                                    .is_some_and(|wp| win_to_flea(&wp).to_ascii_lowercase() == target_lower)
+                            }) {
+                                matches.push(format!(r#"{{"path":"{}","index":{idx}}}"#, escape(ps)));
+                            }
+                        }
+                    }
+                    write_line(
+                        &writer,
+                        &format!(
+                            r#"{{"t":"located","directory":"{}","id":{id},"transferId":{transfer_id},"matches":[{}],"ok":true,"error":""}}"#,
+                            escape(&state.path),
+                            matches.join(",")
+                        ),
+                    );
+                }
+            }
             "mkdir" => {
-                if let Some(name) = json_str(&doc, "name") {
-                    if let Some(base) = flea_to_win(&state.path) {
-                        let _ = fs::create_dir_all(base.join(name));
-                        if let Ok(entries) = read_dir_entries(&state.path, state.hidden) {
-                            state.all_rows = entries;
-                            state.apply_sort_and_filter();
-                            state.emit_listing(&writer, 120, None, None);
+                let parent_win = json_str(&doc, "path")
+                    .and_then(flea_to_win)
+                    .or_else(|| flea_to_win(&state.path));
+                if let (Some(base), Some(name)) = (parent_win, json_str(&doc, "name")) {
+                    if !undo::valid_leaf_for_create(name) {
+                        write_line(
+                            &writer,
+                            &format!(r#"{{"t":"error","where":"mkdir","path":"{}","msg":"Invalid folder name.","mode":0}}"#, escape(name)),
+                        );
+                    } else {
+                        let target = base.join(name);
+                        match fs::create_dir(&target) {
+                            Ok(()) => {
+                                let flea_dst = win_to_flea(&target);
+                                state.undo.record("mkdir", vec![undo::UndoStep::Created { path: target }]);
+                                write_line(
+                                    &writer,
+                                    &format!(r#"{{"t":"made","ok":true,"path":"{}"}}"#, escape(&flea_dst)),
+                                );
+                                state.reload_current(&writer);
+                            }
+                            Err(err) => {
+                                write_line(
+                                    &writer,
+                                    &format!(
+                                        r#"{{"t":"error","where":"mkdir","path":"{}","msg":"{}","mode":0}}"#,
+                                        escape(name),
+                                        escape(&err.to_string())
+                                    ),
+                                );
+                            }
                         }
                     }
                 }
             }
             "newfile" => {
-                if let Some(name) = json_str(&doc, "name") {
-                    if let Some(base) = flea_to_win(&state.path) {
-                        let _ = fs::OpenOptions::new().write(true).create_new(true).open(base.join(name));
-                        if let Ok(entries) = read_dir_entries(&state.path, state.hidden) {
-                            state.all_rows = entries;
-                            state.apply_sort_and_filter();
-                            state.emit_listing(&writer, 120, None, None);
+                let parent_win = json_str(&doc, "path")
+                    .and_then(flea_to_win)
+                    .or_else(|| flea_to_win(&state.path));
+                if let (Some(base), Some(name)) = (parent_win, json_str(&doc, "name")) {
+                    if !undo::valid_leaf_for_create(name) {
+                        write_line(
+                            &writer,
+                            &format!(r#"{{"t":"error","where":"newfile","path":"{}","msg":"Invalid file name.","mode":0}}"#, escape(name)),
+                        );
+                    } else {
+                        let target = base.join(name);
+                        match fs::OpenOptions::new().write(true).create_new(true).open(&target) {
+                            Ok(_) => {
+                                let flea_dst = win_to_flea(&target);
+                                state.undo.record("newfile", vec![undo::UndoStep::Created { path: target }]);
+                                write_line(
+                                    &writer,
+                                    &format!(r#"{{"t":"made","ok":true,"path":"{}"}}"#, escape(&flea_dst)),
+                                );
+                                state.reload_current(&writer);
+                            }
+                            Err(err) => {
+                                write_line(
+                                    &writer,
+                                    &format!(
+                                        r#"{{"t":"error","where":"newfile","path":"{}","msg":"{}","mode":0}}"#,
+                                        escape(name),
+                                        escape(&err.to_string())
+                                    ),
+                                );
+                            }
                         }
                     }
                 }
             }
             "rename" => {
-                if let (Some(from), Some(to)) = (json_str(&doc, "from").or_else(|| json_str(&doc, "path")), json_str(&doc, "to").or_else(|| json_str(&doc, "name"))) {
+                if let (Some(from), Some(to)) = (
+                    json_str(&doc, "from").or_else(|| json_str(&doc, "path")),
+                    json_str(&doc, "to").or_else(|| json_str(&doc, "name")),
+                ) {
                     if let Some(src) = flea_to_win(from) {
                         let dst = if to.contains('/') || to.contains('\\') {
                             flea_to_win(to).unwrap_or_else(|| src.with_file_name(to))
                         } else {
                             src.with_file_name(to)
                         };
-                        let _ = fs::rename(&src, &dst);
-                        if let Ok(entries) = read_dir_entries(&state.path, state.hidden) {
-                            state.all_rows = entries;
-                            state.apply_sort_and_filter();
-                            state.emit_listing(&writer, 120, None, None);
+                        match fs::rename(&src, &dst) {
+                            Ok(()) => {
+                                let flea_dst = win_to_flea(&dst);
+                                state.undo.record(
+                                    "rename",
+                                    vec![undo::UndoStep::Moved { from: src, to: dst }],
+                                );
+                                write_line(
+                                    &writer,
+                                    &format!(r#"{{"t":"renamed","ok":true,"path":"{}"}}"#, escape(&flea_dst)),
+                                );
+                                state.reload_current(&writer);
+                            }
+                            Err(err) => {
+                                write_line(
+                                    &writer,
+                                    &format!(
+                                        r#"{{"t":"error","where":"rename","path":"{}","msg":"{}","mode":0}}"#,
+                                        escape(from),
+                                        escape(&err.to_string())
+                                    ),
+                                );
+                            }
                         }
                     }
                 }
             }
+            "bulkrename" => {
+                let mut paths = Vec::new();
+                let mut names = Vec::new();
+                if let Some(Json::Arr(arr)) = doc.get("paths") {
+                    for p in arr {
+                        if let Some(s) = p.as_str() {
+                            paths.push(s.to_string());
+                        }
+                    }
+                }
+                if let Some(Json::Arr(arr)) = doc.get("names") {
+                    for n in arr {
+                        if let Some(s) = n.as_str() {
+                            names.push(s.to_string());
+                        }
+                    }
+                }
+                let (reply, undo_entry) = undo::bulk_rename(&paths, &names);
+                if let Some(entry) = undo_entry {
+                    state.undo.record(entry.op, entry.steps);
+                    write_line(&writer, &reply);
+                    state.reload_current(&writer);
+                } else {
+                    write_line(&writer, &reply);
+                }
+            }
+            "undo" => {
+                let reply = state.undo.undo(&mut state.recycle_bin);
+                write_line(&writer, &reply);
+                if reply.contains(r#""ok":true"#) {
+                    state.reload_current(&writer);
+                }
+            }
+            "redo" => {
+                let reply = state.undo.redo(&mut state.recycle_bin);
+                write_line(&writer, &reply);
+                if reply.contains(r#""ok":true"#) {
+                    state.reload_current(&writer);
+                }
+            }
             "trash" => {
+                let req_id = json_u64(&doc, "id").unwrap_or(0);
                 let mut targets = Vec::new();
-                if let Some(Json::Arr(arr)) = doc.get("rows") {
-                    for item in arr {
-                        if let Json::Num(n) = item {
-                            if let Ok(idx) = n.parse::<usize>() {
-                                if let Some(full_win) = state.visible_win_path(idx) {
-                                    targets.push(full_win);
+                if let Some(Json::Arr(arr)) = doc.get("paths") {
+                    for p in arr {
+                        if let Some(wp) = p.as_str().and_then(flea_to_win) {
+                            targets.push(wp);
+                        }
+                    }
+                }
+                if targets.is_empty() {
+                    if let Some(Json::Arr(arr)) = doc.get("rows") {
+                        for item in arr {
+                            if let Json::Num(n) = item {
+                                if let Ok(idx) = n.parse::<usize>() {
+                                    if let Some(full_win) = state.visible_win_path(idx) {
+                                        targets.push(full_win);
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                fast_fs::send_many_to_recycle_bin(&targets);
-                if let Ok(entries) = read_dir_entries(&state.path, state.hidden) {
-                    state.all_rows = entries;
-                    state.apply_sort_and_filter();
-                    state.emit_listing(&writer, 120, None, None);
+                let ok_bool = fast_fs::send_many_to_recycle_bin(&targets);
+                if ok_bool {
+                    let moved_json: Vec<String> = targets
+                        .iter()
+                        .map(|p| format!("\"{}\"", escape(&win_to_flea(p))))
+                        .collect();
+                    let undo_steps: Vec<undo::UndoStep> = targets
+                        .iter()
+                        .map(|p| undo::UndoStep::Trashed {
+                            original_win: p.clone(),
+                        })
+                        .collect();
+                    state.undo.record("trash", undo_steps);
+                    write_line(
+                        &writer,
+                        &format!(
+                            r#"{{"t":"trashed","id":{req_id},"ok":{},"failed":0,"moved":[{}]}}"#,
+                            targets.len(),
+                            moved_json.join(",")
+                        ),
+                    );
+                } else {
+                    write_line(
+                        &writer,
+                        &format!(
+                            r#"{{"t":"trashed","id":{req_id},"ok":0,"failed":{},"err":"Could not move items to Recycle Bin.","moved":[]}}"#,
+                            targets.len()
+                        ),
+                    );
                 }
+                state.reload_current(&writer);
             }
             "collisions" | "mergecollisions" => {
                 let id = json_u64(&doc, "id").unwrap_or(0);
@@ -1830,14 +2241,21 @@ fn run_backend() -> i32 {
                 }
                 let job_id = state.alloc_job_id();
                 let moving = op == "move";
+                let total_items = src_paths.len();
                 let mut ok_count = 0usize;
                 let mut failed_count = 0usize;
+                let mut undo_steps = Vec::new();
+                let last_name = src_paths
+                    .first()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
                 if let Some(dest_dir) = dest_dir {
                     write_line(
                         &writer,
                         &format!(
-                            r#"{{"t":"transferstarted","id":{job_id},"n":{},"moving":{moving}}}"#,
-                            src_paths.len()
+                            r#"{{"t":"transferstarted","id":{job_id},"n":{total_items},"moving":{moving}}}"#
                         ),
                     );
                     let mut moved_to_delete = Vec::new();
@@ -1857,14 +2275,17 @@ fn run_backend() -> i32 {
                         if moving {
                             if fs::rename(&src, &dst).is_ok() {
                                 ok_count += 1;
+                                undo_steps.push(undo::UndoStep::Moved { from: src, to: dst });
                             } else if fast_fs::copy_tree_fast(&src, &dst).is_ok() {
-                                moved_to_delete.push(src);
+                                moved_to_delete.push(src.clone());
                                 ok_count += 1;
+                                undo_steps.push(undo::UndoStep::Moved { from: src, to: dst });
                             } else {
                                 failed_count += 1;
                             }
                         } else if fast_fs::copy_tree_fast(&src, &dst).is_ok() {
                             ok_count += 1;
+                            undo_steps.push(undo::UndoStep::Created { path: dst });
                         } else {
                             failed_count += 1;
                         }
@@ -1872,6 +2293,33 @@ fn run_backend() -> i32 {
                     if !moved_to_delete.is_empty() {
                         fast_fs::delete_paths_fast(&moved_to_delete);
                     }
+                    let kind_label = if moving { "move" } else { "copy" };
+                    let has_undo = !undo_steps.is_empty();
+                    if has_undo {
+                        state.undo.record(kind_label, undo_steps);
+                    }
+                    let head = if moving {
+                        format!(
+                            "Moved {ok_count} {}",
+                            if ok_count == 1 { "item" } else { "items" }
+                        )
+                    } else {
+                        format!(
+                            "Copied {ok_count} {}",
+                            if ok_count == 1 { "item" } else { "items" }
+                        )
+                    };
+                    let job_line = state.record_job(TrackedJob {
+                        id: job_id,
+                        kind: kind_label.into(),
+                        head,
+                        file: last_name,
+                        done: ok_count,
+                        total: total_items,
+                        state: if failed_count > 0 && ok_count == 0 { "failed" } else { "done" },
+                        undo: has_undo,
+                    });
+                    write_line(&writer, &job_line);
                     write_line(
                         &writer,
                         &format!(
@@ -1879,12 +2327,104 @@ fn run_backend() -> i32 {
                         ),
                     );
                 }
-                if let Ok(entries) = read_dir_entries(&state.path, state.hidden) {
-                    state.all_rows = entries;
-                    state.apply_sort_and_filter();
-                    state.emit_listing(&writer, 120, None, None);
-                }
+                state.reload_current(&writer);
                 flea::heap::give_back();
+            }
+            "transfercancel" => {}
+            "jobs" => {
+                let op = json_str(&doc, "op").unwrap_or("list");
+                if op == "dismiss" {
+                    if let Some(id) = json_u64(&doc, "id") {
+                        state.jobs.retain(|j| j.id != id);
+                    }
+                }
+                let rows: Vec<String> = state.jobs.iter().rev().map(TrackedJob::json).collect();
+                write_line(
+                    &writer,
+                    &format!(
+                        r#"{{"t":"jobs","jobs":[{}],"unfinished":0,"newest":null,"head":""}}"#,
+                        rows.join(",")
+                    ),
+                );
+            }
+            "link" => {
+                let op = json_str(&doc, "op").unwrap_or("relative");
+                let dest_dir = json_str(&doc, "dest").and_then(flea_to_win);
+                let mut srcs = Vec::new();
+                if let Some(Json::Arr(arr)) = doc.get("paths") {
+                    for p in arr {
+                        if let Some(wp) = p.as_str().and_then(flea_to_win) {
+                            srcs.push(wp);
+                        }
+                    }
+                }
+                if srcs.is_empty() {
+                    if let Some(Json::Arr(arr)) = doc.get("rows") {
+                        for item in arr {
+                            if let Json::Num(n) = item {
+                                if let Ok(idx) = n.parse::<usize>() {
+                                    if let Some(wp) = state.visible_win_path(idx) {
+                                        srcs.push(wp);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(dest) = dest_dir {
+                    let (reply, steps) = print_actions::handle_link(op, &srcs, &dest);
+                    if !steps.is_empty() {
+                        state.undo.record("link", steps);
+                    }
+                    write_line(&writer, &reply);
+                    state.reload_current(&writer);
+                }
+            }
+            "linktarget" => {
+                let reply = print_actions::handle_link_target(&doc);
+                write_line(&writer, &reply);
+            }
+            "permissions" => {
+                let reply = print_actions::handle_permissions(&doc);
+                write_line(&writer, &reply);
+            }
+            "permissionsBatch" => {
+                let reply = print_actions::handle_permissions_batch(&doc);
+                write_line(&writer, &reply);
+            }
+            "actions" => {
+                let reply = print_actions::handle_actions(&doc);
+                write_line(&writer, &reply);
+            }
+            "printoptions" => {
+                let reply = print_actions::handle_print_options(&doc);
+                write_line(&writer, &reply);
+            }
+            "print" => {
+                for line in print_actions::handle_print(&doc) {
+                    write_line(&writer, &line);
+                }
+            }
+            "gitstatus" | "gitrows" | "gitchanges" => {
+                let reply = state.git.handle(cmd, &doc);
+                write_line(&writer, &reply);
+            }
+            "clipImage" => {
+                let id = json_u64(&doc, "id").unwrap_or(0);
+                write_line(&writer, &clip_image::handle_clip_image(id));
+            }
+            "pasteimage" => {
+                let dest = json_str(&doc, "dest").unwrap_or(&state.path);
+                let name = json_str(&doc, "name").unwrap_or("Pasted image.png");
+                let expected = json_str(&doc, "sha256");
+                let (reply, step) = clip_image::handle_paste_image(dest, name, expected);
+                if let Some(s) = step {
+                    state.undo.record("pasteimage", vec![s]);
+                    write_line(&writer, &reply);
+                    state.reload_current(&writer);
+                } else {
+                    write_line(&writer, &reply);
+                }
             }
             "menuaction" => {
                 let mut resolved_paths: Vec<String> = Vec::new();
@@ -2446,6 +2986,181 @@ fn run_plugin_host() -> i32 {
     0
 }
 
+fn run_ui_state_cli(patch: Option<&str>) -> i32 {
+    let store = match flea::uistore::Store::user() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("flea: {e}");
+            return 2;
+        }
+    };
+    let state = match patch {
+        None => store.read(),
+        Some(raw) => match jsondoc::parse(raw)
+            .map_err(|e| format!("the ui.json patch is not JSON ({e})"))
+            .and_then(|p| store.update_preferences(&p))
+        {
+            Ok(next) => next,
+            Err(e) => {
+                eprintln!("flea: {e}");
+                return 2;
+            }
+        },
+    };
+    print!("{}", jsondoc::render(&state));
+    0
+}
+
+fn run_favourites_cli(raw_op: &str) -> i32 {
+    let Ok(op_doc) = jsondoc::parse(raw_op) else {
+        eprintln!("flea: favourites operation is not valid JSON");
+        return 2;
+    };
+    let store = match flea::uistore::Store::user() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("flea: {e}");
+            return 2;
+        }
+    };
+    let op = json_str(&op_doc, "op").unwrap_or("");
+    if op == "inspect" {
+        let state = store.read();
+        let records = state
+            .get("places")
+            .and_then(|p| p.get("favourites"))
+            .and_then(Json::as_array)
+            .unwrap_or(&[]);
+        let mut statuses = Vec::new();
+        if let Some(Json::Arr(indices)) = op_doc.get("indices") {
+            for item in indices.iter().take(128) {
+                let Some(idx) = item.as_f64().map(|n| n as usize) else { continue };
+                let Some(rec) = records.get(idx) else { continue };
+                let mut err = String::new();
+                if let Some(p) = rec.get("path").and_then(Json::as_str) {
+                    if let Some(wp) = flea_to_win(p) {
+                        match fs::metadata(&wp) {
+                            Ok(m) if m.is_dir() => {}
+                            Ok(_) => err = "not a directory".into(),
+                            Err(e) => err = format!("unavailable ({:?})", e.kind()),
+                        }
+                    }
+                }
+                statuses.push(Json::Obj(vec![
+                    ("index".into(), Json::Num(idx.to_string())),
+                    ("record".into(), rec.clone()),
+                    ("error".into(), Json::Str(err)),
+                ]));
+            }
+        }
+        print!(
+            "{}",
+            jsondoc::render(&Json::Obj(vec![("statuses".into(), Json::Arr(statuses))]))
+        );
+        return 0;
+    }
+
+    let result = store.transform(|state| {
+        let current = state
+            .get("places")
+            .and_then(|p| p.get("favourites"))
+            .and_then(Json::as_array)
+            .unwrap_or(&[]);
+        let mut next = current.to_vec();
+        match op {
+            "add" => {
+                let path = json_str(&op_doc, "path").unwrap_or("").to_string();
+                let label = json_str(&op_doc, "label")
+                    .map(String::from)
+                    .unwrap_or_else(|| {
+                        path.trim_end_matches('/')
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(&path)
+                            .to_string()
+                    });
+                if !path.is_empty()
+                    && !next.iter().any(|r| {
+                        r.get("path")
+                            .and_then(Json::as_str)
+                            .is_some_and(|p| p.eq_ignore_ascii_case(&path))
+                    })
+                {
+                    next.push(Json::Obj(vec![
+                        ("label".into(), Json::Str(label)),
+                        ("path".into(), Json::Str(path)),
+                    ]));
+                }
+            }
+            "remove" => {
+                if let Some(idx) = json_u64(&op_doc, "index").map(|i| i as usize) {
+                    if idx < next.len() {
+                        next.remove(idx);
+                    }
+                } else if let Some(path) = json_str(&op_doc, "path") {
+                    next.retain(|r| {
+                        r.get("path")
+                            .and_then(Json::as_str)
+                            .is_none_or(|p| !p.eq_ignore_ascii_case(path))
+                    });
+                }
+            }
+            "rename" => {
+                if let (Some(idx), Some(label)) = (
+                    json_u64(&op_doc, "index").map(|i| i as usize),
+                    json_str(&op_doc, "label"),
+                ) {
+                    if let Some(Json::Obj(fields)) = next.get_mut(idx) {
+                        fields.retain(|(k, _)| k != "label");
+                        fields.insert(0, ("label".into(), Json::Str(label.to_string())));
+                    }
+                }
+            }
+            "reorder" => {
+                if let (Some(from), Some(to)) = (
+                    json_u64(&op_doc, "from").map(|i| i as usize),
+                    json_u64(&op_doc, "to").map(|i| i as usize),
+                ) {
+                    if from < next.len() && to < next.len() {
+                        let item = next.remove(from);
+                        next.insert(to, item);
+                    }
+                }
+            }
+            _ => return Err(format!("unknown favourites op '{op}'")),
+        }
+        let mut root = match state.clone() {
+            Json::Obj(fields) => fields,
+            _ => Vec::new(),
+        };
+        let mut places = match root
+            .iter()
+            .find(|(k, _)| k == "places")
+            .and_then(|(_, v)| match v {
+                Json::Obj(f) => Some(f.clone()),
+                _ => None,
+            }) {
+            Some(p) => p,
+            None => Vec::new(),
+        };
+        places.retain(|(k, _)| k != "favourites");
+        places.push(("favourites".into(), Json::Arr(next)));
+        root.retain(|(k, _)| k != "places");
+        root.push(("places".into(), Json::Obj(places)));
+        Ok(Json::Obj(root))
+    });
+    match result {
+        Ok(doc) => {
+            print!("{}", jsondoc::render(&doc));
+            0
+        }
+        Err(e) => {
+            eprintln!("flea: {e}");
+            2
+        }
+    }
+}
+
 pub fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--backend") {
@@ -2453,6 +3168,16 @@ pub fn main() {
     }
     if args.iter().any(|a| a == "--plugin-host") {
         std::process::exit(run_plugin_host());
+    }
+    if args.first().map(String::as_str) == Some("--ui-state") {
+        std::process::exit(run_ui_state_cli(args.get(1).map(String::as_str)));
+    }
+    if args.first().map(String::as_str) == Some("--favourites") {
+        let Some(op) = args.get(1) else {
+            eprintln!("flea: --favourites takes one JSON operation");
+            std::process::exit(2);
+        };
+        std::process::exit(run_favourites_cli(op));
     }
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("flea {} (windows-native, GPUI + D3D11, protocol v1)", env!("CARGO_PKG_VERSION"));
@@ -2480,8 +3205,10 @@ pub fn main() {
         return;
     }
     // Default: launch the real GPUI `flea-gui.exe` right beside `flea.exe`!
+    // Strip `--gui` if passed by tab tear-off so `flea-gui.exe` opens the target folder directly.
+    let forwarded: Vec<&String> = args.iter().filter(|a| a.as_str() != "--gui").collect();
     let gui_exe = find_gui_exe();
-    match Command::new(&gui_exe).args(&args).spawn() {
+    match Command::new(&gui_exe).args(&forwarded).spawn() {
         Ok(_) => {}
         Err(e) => {
             eprintln!("flea: could not launch {}: {e}", gui_exe.display());

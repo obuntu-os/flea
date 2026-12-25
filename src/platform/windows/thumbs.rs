@@ -73,6 +73,7 @@ pub struct ThumbTag {
 pub struct ThumbJob {
     pub generation: u64,
     pub row: usize,
+    pub trash_id: Option<usize>,
     pub win_path: PathBuf,
     pub mtime: i64,
     pub size: u64,
@@ -199,12 +200,12 @@ impl ThumbPool {
         if !job.refresh && cache_path.is_file() {
             let flea_file = win_to_flea(&cache_path);
             let ms = job.started.elapsed().as_secs_f64() * 1000.0;
-            write_line(&self.writer, &format_thumbed(job.row, &flea_file, ms, job.tag.as_ref()));
+            write_line(&self.writer, &format_job_reply(&job, &flea_file, ms));
             return;
         }
         if job.cache_only {
             let ms = job.started.elapsed().as_secs_f64() * 1000.0;
-            write_line(&self.writer, &format_thumbed(job.row, "", ms, job.tag.as_ref()));
+            write_line(&self.writer, &format_job_reply(&job, "", ms));
             return;
         }
         self.ensure_workers();
@@ -254,6 +255,17 @@ fn cache_path_for(cache_dir: &Path, win_path: &Path, mtime: i64, size: u64) -> P
         let _ = write!(hex, "{b:02x}");
     }
     cache_dir.join(format!("{hex}.png"))
+}
+
+pub fn format_trashthumbed(id: usize, file: &str) -> String {
+    format!(r#"{{"t":"trashthumbed","id":{id},"file":"{}"}}"#, escape(file))
+}
+
+fn format_job_reply(job: &ThumbJob, file: &str, ms: f64) -> String {
+    match job.trash_id {
+        Some(id) => format_trashthumbed(id, file),
+        None => format_thumbed(job.row, file, ms, job.tag.as_ref()),
+    }
 }
 
 pub fn format_thumbed(row: usize, file: &str, ms: f64, tag: Option<&ThumbTag>) -> String {
@@ -334,7 +346,7 @@ fn worker_loop(
             String::new()
         };
         let ms = job.started.elapsed().as_secs_f64() * 1000.0;
-        write_line(&writer, &format_thumbed(job.row, &flea_file, ms, job.tag.as_ref()));
+        write_line(&writer, &format_job_reply(&job, &flea_file, ms));
     }
 
     if com_ok {
