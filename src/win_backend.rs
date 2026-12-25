@@ -34,7 +34,7 @@ use flea::ui_logic_plugin_settings::{
     store as plugin_store,
     wire::{self as plugin_wire, Listing as PluginListing, Outcome as PluginOutcome, Plugin, Source},
 };
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
@@ -998,6 +998,9 @@ struct BackendState {
     undo: undo::UndoJournal,
     git: git::GitState,
     jobs: Vec<TrackedJob>,
+    outline_open: BTreeSet<String>,
+    outline_disabled: bool,
+    listed_open_names: Vec<String>,
     next_job_id: u64,
 }
 
@@ -1028,7 +1031,76 @@ impl BackendState {
             undo: undo::UndoJournal::default(),
             git: git::GitState::default(),
             jobs: Vec::new(),
+            outline_open: BTreeSet::new(),
+            outline_disabled: false,
+            listed_open_names: Vec::new(),
             next_job_id: 1,
+        }
+    }
+
+    fn expand_outline_rows(&mut self, mut top: Vec<RowEntry>) -> Vec<RowEntry> {
+        self.listed_open_names.clear();
+        sort_rows(&mut top, self.sort_by, self.desc, self.dirs_first);
+        if self.outline_disabled || self.outline_open.is_empty() {
+            return top;
+        }
+        let base_prefix = format!("{}/", self.path.trim_end_matches('/'));
+        let has_any = self
+            .outline_open
+            .iter()
+            .any(|p| p.to_ascii_lowercase().starts_with(&base_prefix.to_ascii_lowercase()));
+        if !has_any {
+            return top;
+        }
+        let mut out = Vec::with_capacity(top.len() + 32);
+        let mut open_names = Vec::new();
+        self.append_outline_level(&base_prefix, "", top, 0, &mut out, &mut open_names);
+        self.listed_open_names = open_names;
+        out
+    }
+
+    fn append_outline_level(
+        &self,
+        base_prefix: &str,
+        rel_prefix: &str,
+        entries: Vec<RowEntry>,
+        depth: usize,
+        out: &mut Vec<RowEntry>,
+        open_names: &mut Vec<String>,
+    ) {
+        if depth > 12 {
+            return;
+        }
+        for mut row in entries {
+            let rel_name = if rel_prefix.is_empty() {
+                row.name.clone()
+            } else {
+                format!("{rel_prefix}/{}", row.name)
+            };
+            let is_dir = row.dir;
+            row.name = rel_name.clone();
+            out.push(row);
+            if is_dir {
+                let full_flea = format!("{base_prefix}{rel_name}");
+                let is_open = self
+                    .outline_open
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(&full_flea));
+                if is_open {
+                    open_names.push(rel_name.clone());
+                    if let Ok(mut children) = read_dir_entries(&full_flea, self.hidden) {
+                        sort_rows(&mut children, self.sort_by, self.desc, self.dirs_first);
+                        self.append_outline_level(
+                            base_prefix,
+                            &rel_name,
+                            children,
+                            depth + 1,
+                            out,
+                            open_names,
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -1047,8 +1119,12 @@ impl BackendState {
 
     fn reload_current(&mut self, writer: &Arc<Mutex<io::Stdout>>) {
         if let Ok(entries) = read_dir_entries(&self.path, self.hidden) {
-            self.all_rows = entries;
-            self.apply_sort_and_filter();
+            self.all_rows = self.expand_outline_rows(entries);
+            if self.listed_open_names.is_empty() {
+                self.apply_sort_and_filter();
+            } else {
+                self.visible = (0..self.all_rows.len()).collect();
+            }
             self.emit_listing(writer, 120, None, None);
         }
     }
@@ -1120,6 +1196,14 @@ impl BackendState {
         }
         if let Some(pg) = picker_gen {
             extra.push_str(&format!(r#","pickerGen":{pg}"#));
+        }
+        if !self.listed_open_names.is_empty() {
+            let open_json: Vec<String> = self
+                .listed_open_names
+                .iter()
+                .map(|n| format!(r#"{{"n":"{}","w":true}}"#, escape(n)))
+                .collect();
+            extra.push_str(&format!(r#","open":[{}]"#, open_json.join(",")));
         }
         let listed = format!(
             r#"{{"t":"listed","path":"{}","n":{total},"w":true,"class":""{extra}}}"#,
@@ -1219,9 +1303,13 @@ fn run_backend() -> i32 {
                         state.path = new_path;
                         state.win_dir = flea_to_win(&state.path);
                         let prev_len = state.all_rows.len();
-                        state.all_rows = entries;
+                        state.all_rows = state.expand_outline_rows(entries);
                         state.filter.clear();
-                        state.apply_sort_and_filter();
+                        if state.listed_open_names.is_empty() {
+                            state.apply_sort_and_filter();
+                        } else {
+                            state.visible = (0..state.all_rows.len()).collect();
+                        }
                         state.emit_listing(&writer, first, gen_num, picker_gen);
                         if !state.last_recent.eq_ignore_ascii_case(&state.path) {
                             state.last_recent = state.path.clone();
@@ -1243,6 +1331,64 @@ fn run_backend() -> i32 {
                             escape(&err.to_string())
                         );
                         write_line(&writer, &e);
+                    }
+                }
+            }
+            "outline" => {
+                if json_bool(&doc, "undo").unwrap_or(false) {
+                    write_line(&writer, r#"{"t":"outlineundone"}"#);
+                } else if doc.get("settle").is_some() {
+                    write_line(
+                        &writer,
+                        &format!(r#"{{"t":"outlinedrew","listing":{},"drawn":[],"left":[]}}"#, state.listing_id),
+                    );
+                } else {
+                    if let Some(en) = json_bool(&doc, "enabled") {
+                        state.outline_disabled = !en;
+                    }
+                    let open = json_bool(&doc, "open").unwrap_or(true);
+                    let mut req_rows = Vec::new();
+                    if let Some(Json::Arr(arr)) = doc.get("rows") {
+                        for item in arr {
+                            if let Json::Num(n) = item {
+                                if let Ok(idx) = n.parse::<usize>() {
+                                    req_rows.push(idx);
+                                }
+                            }
+                        }
+                    } else if let Some(idx) = json_u64(&doc, "row") {
+                        req_rows.push(idx as usize);
+                    }
+                    let mut changed = false;
+                    for idx in req_rows {
+                        if let (Some(row), Some(wp)) = (state.visible_row(idx), state.visible_win_path(idx)) {
+                            if row.dir {
+                                let fp = win_to_flea(&wp);
+                                if open {
+                                    state.outline_open.insert(fp);
+                                } else {
+                                    let prefix = format!("{}/", fp.to_ascii_lowercase());
+                                    state.outline_open.retain(|p| {
+                                        let pl = p.to_ascii_lowercase();
+                                        pl != fp.to_ascii_lowercase() && !pl.starts_with(&prefix)
+                                    });
+                                }
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed || doc.get("enabled").is_some() {
+                        let first = json_u64(&doc, "first").unwrap_or(320) as usize;
+                        let picker_gen = json_u64(&doc, "pickerGen");
+                        if let Ok(entries) = read_dir_entries(&state.path, state.hidden) {
+                            state.all_rows = state.expand_outline_rows(entries);
+                            if state.listed_open_names.is_empty() {
+                                state.apply_sort_and_filter();
+                            } else {
+                                state.visible = (0..state.all_rows.len()).collect();
+                            }
+                            state.emit_listing(&writer, first, None, picker_gen);
+                        }
                     }
                 }
             }

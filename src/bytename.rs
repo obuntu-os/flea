@@ -22,7 +22,18 @@ pub fn name_text(raw: &[u8]) -> Cow<'_, str> {
 
 // The text of a whole path, each component as name_text writes it; replaces to_string_lossy wherever the text names a file.
 pub fn path_text(path: &Path) -> Cow<'_, str> {
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        let bytes = raw.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            let normalized = raw.replace('\\', "/");
+            let trimmed = normalized.trim_end_matches('/');
+            return Cow::Owned(format!("/{trimmed}"));
+        }
+        return raw;
+    }
+    #[cfg(all(not(unix), not(windows)))]
     {
         return path.to_string_lossy();
     }
@@ -54,10 +65,11 @@ pub fn text_path(text: &str) -> Cow<'_, Path> {
             && bytes[1].is_ascii_alphabetic()
             && bytes[2] == b':'
         {
-            if bytes.len() == 3 {
-                return Cow::Owned(PathBuf::from(format!("{}\\", &text[1..])));
+            let mut win = text[1..].replace('/', "\\");
+            if win.len() == 2 {
+                win.push('\\');
             }
-            return Cow::Borrowed(Path::new(&text[1..]));
+            return Cow::Owned(PathBuf::from(win));
         }
         return Cow::Borrowed(Path::new(text));
     }

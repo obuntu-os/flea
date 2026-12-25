@@ -62,6 +62,8 @@ jobs:
 
           $wireInput = @(
             "{`"c`":`"list`",`"path`":`"$ciFlea`",`"first`":20}",
+            '{"c":"outline","rows":[0],"open":true,"first":20}',
+            '{"c":"outline","rows":[0],"open":false,"first":20}',
             '{"c":"fsinfo"}',
             '{"c":"sort","by":"size","desc":true,"foldersFirst":true}',
             '{"c":"filter","query":"alp","id":1}',
@@ -87,7 +89,7 @@ jobs:
           $wireOut = $wireInput | .\dist\windows\flea.exe --backend
           $wireJoined = $wireOut -join "`n"
           foreach ($expect in @(
-            '"t":"listed"', '"t":"rows"', '"t":"fsinfo"', '"t":"filtered"',
+            '"t":"listed"', '"t":"rows"', '"open":[{"n":"sub"', '"t":"fsinfo"', '"t":"filtered"',
             '"t":"code"', '"t":"located"', '"t":"devs"', '"t":"formats"',
             '"t":"actions"', '"t":"printoptions"', '"t":"permissions"',
             '"t":"made"', '"t":"undone"', '"t":"redone"', '"t":"bulkrenamed"',
