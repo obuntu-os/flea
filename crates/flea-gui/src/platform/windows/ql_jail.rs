@@ -94,7 +94,11 @@ pub fn decode(
     if !current() {
         return Err(RasterRefusal::Unreadable);
     }
-    let bytes = std::fs::read(path).map_err(|_| RasterRefusal::Unreadable)?;
+    let real_path = path
+        .to_str()
+        .map(flea::bytename::view)
+        .unwrap_or(std::borrow::Cow::Borrowed(path));
+    let bytes = std::fs::read(real_path.as_ref()).map_err(|_| RasterRefusal::Unreadable)?;
     if bytes.len() > 64 * 1024 * 1024 {
         return Err(RasterRefusal::TooLarge);
     }

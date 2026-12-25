@@ -369,12 +369,18 @@ impl RecycleBinState {
                 )
             }
             "summary" => {
+                if self.items.is_empty() {
+                    self.items = scan_recycle_bin();
+                }
                 let bytes: u64 = self.items.iter().map(|i| i.size).fold(0u64, u64::saturating_add);
                 format!(
                     r#"{{"t":"trashbrowse","id":{id},"op":"summary","ok":true,"bytes":{bytes},"partial":false}}"#
                 )
             }
             "select" => {
+                if self.items.is_empty() {
+                    self.items = scan_recycle_bin();
+                }
                 let all = json_bool(doc, "all");
                 if all {
                     let tok = self.next_tok();
@@ -432,6 +438,9 @@ impl RecycleBinState {
                 format!(r#"{{"t":"trashbrowse","id":{id},"op":"cancel","ok":true}}"#)
             }
             "restore" => {
+                if self.items.is_empty() {
+                    self.items = scan_recycle_bin();
+                }
                 let all = json_bool(doc, "all");
                 let uris = json_strings(doc, "uris");
                 let excluded = json_strings(doc, "exclude");
@@ -489,6 +498,9 @@ impl RecycleBinState {
                 )
             }
             "delete" => {
+                if self.items.is_empty() {
+                    self.items = scan_recycle_bin();
+                }
                 let tok = json_u64(doc, "token").unwrap_or(0);
                 let prep = self.prepared.take().filter(|p| tok == 0 || p.token == tok);
                 let (all, uris, excluded) = match prep {

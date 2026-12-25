@@ -2,10 +2,20 @@
 //! Speaks Flea's exact JSON-lines wire protocol to the real GPU-accelerated GPUI `flea-gui.exe`
 //! (zero separate UI — 100% real `crates/flea-gui` on top of D3D11 + DirectWrite!).
 
+#[path = "platform/windows/archive.rs"]
+mod archive;
+#[path = "platform/windows/code_preview.rs"]
+mod code_preview;
 #[path = "platform/windows/fast_fs.rs"]
-mod fast_fs;
+pub(crate) mod fast_fs;
+#[path = "platform/windows/menu_actions.rs"]
+mod menu_actions;
 #[path = "platform/windows/recycle_bin.rs"]
 mod recycle_bin;
+#[path = "platform/windows/search.rs"]
+mod search;
+#[path = "platform/windows/thumbs.rs"]
+mod thumbs;
 
 use flea::json::escape;
 use flea::jsondoc::{self, Json};
@@ -79,7 +89,7 @@ unsafe extern "system" {
 const DIRSIZE_MAX_ENTRIES: usize = 60_000;
 const DIRSIZE_MAX_MS: u128 = 1500;
 
-fn to_wide(s: &str) -> Vec<u16> {
+pub(crate) fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
 }
 
@@ -133,16 +143,16 @@ fn home_flea_path() -> String {
 }
 
 #[derive(Clone, Debug)]
-struct RowEntry {
-    name: String,
-    dir: bool,
-    size: u64,
-    mtime: i64,
-    icon: &'static str,
-    kind: &'static str,
+pub(crate) struct RowEntry {
+    pub(crate) name: String,
+    pub(crate) dir: bool,
+    pub(crate) size: u64,
+    pub(crate) mtime: i64,
+    pub(crate) icon: &'static str,
+    pub(crate) kind: &'static str,
 }
 
-fn classify_icon_and_kind(name: &str, dir: bool) -> (&'static str, &'static str) {
+pub(crate) fn classify_icon_and_kind(name: &str, dir: bool) -> (&'static str, &'static str) {
     if dir {
         return ("folder", "Folder");
     }
@@ -189,7 +199,7 @@ fn list_windows_drives() -> Vec<RowEntry> {
     out
 }
 
-fn filetime_to_unix(ft: FILETIME) -> i64 {
+pub(crate) fn filetime_to_unix(ft: FILETIME) -> i64 {
     let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
     // Windows FILETIME epoch (1601-01-01) -> Unix epoch (1970-01-01) in 100ns units
     const EPOCH_DIFF_SECS: u64 = 11_644_473_600;
@@ -197,7 +207,7 @@ fn filetime_to_unix(ft: FILETIME) -> i64 {
     secs.saturating_sub(EPOCH_DIFF_SECS) as i64
 }
 
-fn wide_name_to_string(buf: &[u16]) -> String {
+pub(crate) fn wide_name_to_string(buf: &[u16]) -> String {
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..len])
 }
@@ -658,7 +668,7 @@ fn walk_dir_size_bounded(root: &Path, cancel_token: &AtomicU64, my_gen: u64) -> 
     (total, partial)
 }
 
-fn open_with_shell(path: &Path) {
+pub(crate) fn open_with_shell(path: &Path) {
     let w = to_wide(&path.to_string_lossy());
     let op = to_wide("open");
     unsafe {
@@ -944,10 +954,15 @@ struct BackendState {
     dirsize_cache: Arc<Mutex<HashMap<String, (u64, bool)>>>,
     watcher: Option<DirWatcher>,
     recycle_bin: recycle_bin::RecycleBinState,
+    thumbs: thumbs::ThumbPool,
+    search: Option<search::SearchSession>,
+    prev_search_names: Vec<String>,
+    menu: menu_actions::MenuActionState,
+    next_job_id: u64,
 }
 
 impl BackendState {
-    fn new() -> Self {
+    fn new(writer: Arc<Mutex<io::Stdout>>) -> Self {
         let path = home_flea_path();
         let win_dir = flea_to_win(&path);
         Self {
@@ -966,7 +981,18 @@ impl BackendState {
             dirsize_cache: Arc::new(Mutex::new(HashMap::new())),
             watcher: None,
             recycle_bin: recycle_bin::RecycleBinState::default(),
+            thumbs: thumbs::ThumbPool::new(writer),
+            search: None,
+            prev_search_names: Vec::new(),
+            menu: menu_actions::MenuActionState::default(),
+            next_job_id: 1,
         }
+    }
+
+    fn alloc_job_id(&mut self) -> u64 {
+        let id = self.next_job_id;
+        self.next_job_id = self.next_job_id.wrapping_add(1).max(1);
+        id
     }
 
     fn visible_row(&self, idx: usize) -> Option<&RowEntry> {
@@ -976,7 +1002,13 @@ impl BackendState {
     fn visible_win_path(&self, idx: usize) -> Option<PathBuf> {
         let row = self.visible_row(idx)?;
         match &self.win_dir {
-            Some(dir) => Some(dir.join(&row.name)),
+            Some(dir) => {
+                if row.name.contains('/') {
+                    Some(dir.join(row.name.replace('/', "\\")))
+                } else {
+                    Some(dir.join(&row.name))
+                }
+            }
             None => Some(PathBuf::from(format!("{}\\", row.name))),
         }
     }
@@ -1036,16 +1068,39 @@ impl BackendState {
     }
 }
 
-fn write_line(writer: &Arc<Mutex<io::Stdout>>, line: &str) {
+pub(crate) fn write_line(writer: &Arc<Mutex<io::Stdout>>, line: &str) {
     if let Ok(mut out) = writer.lock() {
         let _ = writeln!(out, "{line}");
         let _ = out.flush();
     }
 }
 
+fn unique_keep_path(dest_dir: &Path, name: &std::ffi::OsStr) -> PathBuf {
+    let base = dest_dir.join(name);
+    if !base.exists() {
+        return base;
+    }
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("item");
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{e}"))
+        .unwrap_or_default();
+    for n in 1..=9999usize {
+        let candidate = dest_dir.join(format!("{stem} ({n}){ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    base
+}
+
 fn run_backend() -> i32 {
     let writer = Arc::new(Mutex::new(io::stdout()));
-    let mut state = BackendState::new();
+    let mut state = BackendState::new(Arc::clone(&writer));
     let stdin = io::stdin();
     let reader = BufReader::new(stdin.lock());
 
@@ -1061,12 +1116,16 @@ fn run_backend() -> i32 {
         let cmd = json_str(&doc, "c").unwrap_or("");
         match cmd {
             "quit" => {
-                // Cancel any background dirsize walker and watcher immediately so flea-gui closes in <10ms!
+                // Cancel any background dirsize walker, thumbs, search, and watcher immediately so flea-gui closes in <10ms!
                 state.dirsize_gen.fetch_add(1, Ordering::AcqRel);
+                state.thumbs.shutdown();
+                state.search = None;
                 state.watcher = None;
                 std::process::exit(0);
             }
             "list" => {
+                state.search = None;
+                state.thumbs.reset();
                 let raw_path = json_str(&doc, "path").unwrap_or("/");
                 let normalized = if raw_path.len() >= 2 && raw_path.as_bytes()[1] == b':' {
                     format!("/{}", raw_path.replace('\\', "/"))
@@ -1159,14 +1218,255 @@ fn run_backend() -> i32 {
                 state.emit_listing(&writer, first, gen_num, None);
             }
             "filter" => {
-                state.filter = json_str(&doc, "text")
-                    .or_else(|| json_str(&doc, "query"))
-                    .unwrap_or("")
-                    .to_string();
-                let first = json_u64(&doc, "first").unwrap_or(120) as usize;
-                let gen_num = json_u64(&doc, "gen");
-                state.apply_sort_and_filter();
-                state.emit_listing(&writer, first, gen_num, None);
+                let started = Instant::now();
+                let query = json_str(&doc, "query")
+                    .or_else(|| json_str(&doc, "text"))
+                    .unwrap_or("");
+                let id = json_u64(&doc, "id").unwrap_or(0);
+                let total = state.visible.len();
+                let narrowed = flea::ui_logic_listing_filter::narrow(
+                    query,
+                    state
+                        .visible
+                        .iter()
+                        .enumerate()
+                        .map(|(row, &raw_idx)| (row, state.all_rows[raw_idx].name.as_str())),
+                );
+                let mut reply = format!(
+                    r#"{{"t":"filtered","id":{id},"query":"{}","n":{total},"rows":"#,
+                    escape(query)
+                );
+                match narrowed {
+                    None => reply.push_str("null"),
+                    Some(narrowed) => {
+                        reply.push('[');
+                        for (at, row) in narrowed.exact.iter().enumerate() {
+                            if at > 0 {
+                                reply.push(',');
+                            }
+                            use std::fmt::Write as _;
+                            let _ = write!(reply, "{row}");
+                        }
+                        reply.push(']');
+                        if narrowed.exact.is_empty() && !narrowed.close.is_empty() {
+                            reply.push_str(r#","close":["#);
+                            for (at, row) in narrowed.close.iter().enumerate() {
+                                if at > 0 {
+                                    reply.push(',');
+                                }
+                                use std::fmt::Write as _;
+                                let _ = write!(reply, "{row}");
+                            }
+                            reply.push(']');
+                        }
+                    }
+                }
+                let ms = started.elapsed().as_secs_f64() * 1000.0;
+                reply.push_str(&format!(r#","ms":{ms:.3},"listing":{}}}"#, state.listing_id));
+                write_line(&writer, &reply);
+            }
+            "code" => {
+                let reply = code_preview::handle(&doc);
+                write_line(&writer, &reply);
+            }
+            "thumbwarm" => {}
+            "thumbcancel" => {
+                let mut rows = Vec::new();
+                if let Some(Json::Arr(arr)) = doc.get("rows") {
+                    for item in arr {
+                        if let Json::Num(n) = item {
+                            if let Ok(idx) = n.parse::<usize>() {
+                                rows.push(idx);
+                            }
+                        }
+                    }
+                }
+                if rows.is_empty() {
+                    state.thumbs.reset();
+                } else {
+                    state.thumbs.cancel_rows(&rows);
+                }
+            }
+            "thumb" => {
+                let cache_only = json_bool(&doc, "cacheOnly").unwrap_or(false);
+                let refresh = json_bool(&doc, "refresh").unwrap_or(false);
+                let tag = match (
+                    json_str(&doc, "thumbToken"),
+                    json_str(&doc, "thumbPath"),
+                    json_u64(&doc, "thumbListing"),
+                ) {
+                    (Some(token), Some(path), Some(listing)) if !token.is_empty() => {
+                        Some(thumbs::ThumbTag {
+                            token: token.to_string(),
+                            path: path.to_string(),
+                            listing,
+                        })
+                    }
+                    _ => None,
+                };
+                let generation = state.thumbs.current_gen();
+                let mut rows = Vec::new();
+                if let Some(Json::Arr(arr)) = doc.get("rows") {
+                    for item in arr {
+                        if let Json::Num(n) = item {
+                            if let Ok(idx) = n.parse::<usize>() {
+                                rows.push(idx);
+                            }
+                        }
+                    }
+                }
+                for row_idx in rows {
+                    let started = Instant::now();
+                    let Some(row) = state.visible_row(row_idx) else {
+                        continue;
+                    };
+                    let Some(win_path) = state.visible_win_path(row_idx) else {
+                        continue;
+                    };
+                    if row.dir || !thumbs::ThumbPool::is_thumbnailable_name(&row.name) {
+                        let ms = started.elapsed().as_secs_f64() * 1000.0;
+                        write_line(
+                            &writer,
+                            &thumbs::format_thumbed(row_idx, "", ms, tag.as_ref()),
+                        );
+                        continue;
+                    }
+                    state.thumbs.submit(thumbs::ThumbJob {
+                        generation,
+                        row: row_idx,
+                        win_path,
+                        mtime: row.mtime,
+                        size: row.size,
+                        cache_only,
+                        refresh,
+                        tag: tag.clone(),
+                        started,
+                    });
+                }
+            }
+            "searchopen" => {
+                let raw_path = json_str(&doc, "path").unwrap_or(&state.path);
+                let normalized = if raw_path.len() >= 2 && raw_path.as_bytes()[1] == b':' {
+                    format!("/{}", raw_path.replace('\\', "/"))
+                } else {
+                    raw_path.replace('\\', "/")
+                };
+                let hidden = json_bool(&doc, "hidden").unwrap_or(state.hidden);
+                state.search = None;
+                if let Some(win_dir) = flea_to_win(&normalized) {
+                    state.search = Some(search::SearchSession::open(
+                        normalized.clone(),
+                        win_dir,
+                        hidden,
+                    ));
+                }
+                write_line(
+                    &writer,
+                    &format!(r#"{{"t":"searchopened","path":"{}"}}"#, escape(&normalized)),
+                );
+            }
+            "searchquery" => {
+                let query = json_str(&doc, "query").unwrap_or("");
+                let generation = json_u64(&doc, "gen").unwrap_or(0) as usize;
+                let count = json_u64(&doc, "count").unwrap_or(120) as usize;
+                if let Some(sess) = state.search.as_mut() {
+                    state.prev_search_names = state.all_rows.iter().map(|r| r.name.clone()).collect();
+                    let (rows, scanned, ms, walking, reason) = sess.query(query, generation);
+                    let scope_flea = sess.scope_flea.clone();
+                    let scope_win = sess.scope_win.clone();
+                    state.path = scope_flea;
+                    state.win_dir = Some(scope_win);
+                    state.thumbs.reset();
+                    state.all_rows = rows;
+                    state.visible = (0..state.all_rows.len()).collect();
+                    let total = state.visible.len();
+                    state.emit_listing(&writer, count, Some(generation as u64), None);
+                    write_line(
+                        &writer,
+                        &format!(
+                            r#"{{"t":"searched","n":{total},"scanned":{scanned},"ms":{ms:.3},"cancelled":false,"gen":{generation},"walking":{walking},"partial":{},"partial_reason":"{reason}"}}"#,
+                            !reason.is_empty()
+                        ),
+                    );
+                }
+            }
+            "searchcancel" => {
+                if let Some(sess) = state.search.as_ref() {
+                    sess.cancel();
+                    let scanned = sess.scanned();
+                    let total = state.visible.len();
+                    write_line(
+                        &writer,
+                        &format!(
+                            r#"{{"t":"searched","n":{total},"scanned":{scanned},"ms":0.100,"cancelled":true,"gen":0,"walking":false,"partial":true,"partial_reason":"cancelled"}}"#
+                        ),
+                    );
+                }
+            }
+            "searchclose" => {
+                let closed_path = state
+                    .search
+                    .take()
+                    .map(|s| s.scope_flea.clone())
+                    .unwrap_or_else(|| state.path.clone());
+                state.prev_search_names.clear();
+                flea::heap::give_back();
+                write_line(
+                    &writer,
+                    &format!(r#"{{"t":"searchclosed","path":"{}"}}"#, escape(&closed_path)),
+                );
+            }
+            "searchremap" => {
+                let generation = json_u64(&doc, "gen").unwrap_or(0);
+                let from = json_u64(&doc, "from").unwrap_or(0);
+                let cursor = json_u64(&doc, "cursor").unwrap_or(u64::MAX) as usize;
+                let mut req_rows = Vec::new();
+                if let Some(Json::Arr(arr)) = doc.get("rows") {
+                    for item in arr {
+                        if let Json::Num(n) = item {
+                            if let Ok(idx) = n.parse::<usize>() {
+                                req_rows.push(idx);
+                            }
+                        }
+                    }
+                }
+                let (mapped, mapped_cursor) = if let Some(sess) = state.search.as_ref() {
+                    sess.remap(&state.prev_search_names, &req_rows, cursor)
+                } else {
+                    (Vec::new(), None)
+                };
+                let rows_s: Vec<String> = mapped.iter().map(|r| r.to_string()).collect();
+                let cursor_json = mapped_cursor
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "null".into());
+                write_line(
+                    &writer,
+                    &format!(
+                        r#"{{"t":"searchremap","ok":true,"gen":{generation},"from":{from},"listing":{},"rows":[{}],"cursor":{cursor_json}}}"#,
+                        state.listing_id,
+                        rows_s.join(",")
+                    ),
+                );
+            }
+            "search" => {
+                let raw_path = json_str(&doc, "path").unwrap_or(&state.path);
+                let query = json_str(&doc, "query").unwrap_or("");
+                let hidden = json_bool(&doc, "hidden").unwrap_or(state.hidden);
+                if let Some((rows, scanned, ms)) = search::one_shot(raw_path, query, hidden) {
+                    state.path = raw_path.replace('\\', "/");
+                    state.win_dir = flea_to_win(&state.path);
+                    state.thumbs.reset();
+                    state.all_rows = rows;
+                    state.visible = (0..state.all_rows.len()).collect();
+                    let total = state.visible.len();
+                    state.emit_listing(&writer, 120, None, None);
+                    write_line(
+                        &writer,
+                        &format!(
+                            r#"{{"t":"searched","n":{total},"scanned":{scanned},"ms":{ms:.3},"cancelled":false,"walking":false,"partial":false,"partial_reason":""}}"#
+                        ),
+                    );
+                }
             }
             "fsinfo" => {
                 let free = free_disk_bytes(&state.path);
@@ -1442,32 +1742,142 @@ fn run_backend() -> i32 {
                     state.emit_listing(&writer, 120, None, None);
                 }
             }
-            "transfer" => {
-                let op = json_str(&doc, "op").unwrap_or("copy");
+            "collisions" | "mergecollisions" => {
+                let id = json_u64(&doc, "id").unwrap_or(0);
                 let dest_dir = json_str(&doc, "dest").and_then(flea_to_win);
-                if let (Some(dest_dir), Some(Json::Arr(srcs))) = (dest_dir, doc.get("sources")) {
-                    let mut moved_to_delete = Vec::new();
-                    for s in srcs {
-                        if let Some(src_str) = s.as_str() {
-                            if let Some(src) = flea_to_win(src_str) {
-                                if let Some(name) = src.file_name() {
-                                    let dst = dest_dir.join(name);
-                                    if op == "move" {
-                                        if fs::rename(&src, &dst).is_err() {
-                                            if fast_fs::copy_tree_fast(&src, &dst).is_ok() {
-                                                moved_to_delete.push(src);
-                                            }
-                                        }
-                                    } else {
-                                        let _ = fast_fs::copy_tree_fast(&src, &dst);
+                let mut srcs: Vec<PathBuf> = Vec::new();
+                if let Some(Json::Arr(arr)) = doc.get("paths") {
+                    for p in arr {
+                        if let Some(s) = p.as_str().and_then(flea_to_win) {
+                            srcs.push(s);
+                        }
+                    }
+                }
+                if srcs.is_empty() {
+                    if let Some(Json::Arr(arr)) = doc.get("rows") {
+                        for item in arr {
+                            if let Json::Num(n) = item {
+                                if let Ok(idx) = n.parse::<usize>() {
+                                    if let Some(wp) = state.visible_win_path(idx) {
+                                        srcs.push(wp);
                                     }
                                 }
                             }
                         }
                     }
+                }
+                let mut names = Vec::new();
+                let mut total = 0usize;
+                let mut mergeable = false;
+                if let Some(dest) = dest_dir {
+                    for src in &srcs {
+                        let Some(name_os) = src.file_name() else {
+                            continue;
+                        };
+                        let dst = dest.join(name_os);
+                        if dst.eq(src) || !dst.exists() {
+                            continue;
+                        }
+                        total += 1;
+                        let is_dir = src.is_dir();
+                        if is_dir && dst.is_dir() {
+                            mergeable = true;
+                        }
+                        if names.len() < 12 {
+                            let name_str = name_os.to_string_lossy();
+                            let (icon, _) = classify_icon_and_kind(&name_str, is_dir);
+                            names.push(format!(
+                                r#"{{"n":"{}","d":{is_dir},"i":"{icon}"}}"#,
+                                escape(&name_str)
+                            ));
+                        }
+                    }
+                }
+                write_line(
+                    &writer,
+                    &format!(
+                        r#"{{"t":"collisions","id":{id},"total":{total},"names":[{}],"mergeable":{mergeable}}}"#,
+                        names.join(",")
+                    ),
+                );
+            }
+            "transfer" => {
+                let op = json_str(&doc, "op").unwrap_or("copy");
+                let collide = json_str(&doc, "collide").unwrap_or("overwrite");
+                let dest_dir = json_str(&doc, "dest").and_then(flea_to_win);
+                let mut src_paths: Vec<PathBuf> = Vec::new();
+                for key in ["paths", "sources"] {
+                    if let Some(Json::Arr(arr)) = doc.get(key) {
+                        for s in arr {
+                            if let Some(wp) = s.as_str().and_then(flea_to_win) {
+                                src_paths.push(wp);
+                            }
+                        }
+                    }
+                }
+                if src_paths.is_empty() {
+                    if let Some(Json::Arr(arr)) = doc.get("rows") {
+                        for item in arr {
+                            if let Json::Num(n) = item {
+                                if let Ok(idx) = n.parse::<usize>() {
+                                    if let Some(wp) = state.visible_win_path(idx) {
+                                        src_paths.push(wp);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let job_id = state.alloc_job_id();
+                let moving = op == "move";
+                let mut ok_count = 0usize;
+                let mut failed_count = 0usize;
+                if let Some(dest_dir) = dest_dir {
+                    write_line(
+                        &writer,
+                        &format!(
+                            r#"{{"t":"transferstarted","id":{job_id},"n":{},"moving":{moving}}}"#,
+                            src_paths.len()
+                        ),
+                    );
+                    let mut moved_to_delete = Vec::new();
+                    for src in src_paths {
+                        let Some(name) = src.file_name() else {
+                            failed_count += 1;
+                            continue;
+                        };
+                        let mut dst = dest_dir.join(name);
+                        if dst.exists() {
+                            match collide {
+                                "skip" => continue,
+                                "keep" => dst = unique_keep_path(&dest_dir, name),
+                                _ => {}
+                            }
+                        }
+                        if moving {
+                            if fs::rename(&src, &dst).is_ok() {
+                                ok_count += 1;
+                            } else if fast_fs::copy_tree_fast(&src, &dst).is_ok() {
+                                moved_to_delete.push(src);
+                                ok_count += 1;
+                            } else {
+                                failed_count += 1;
+                            }
+                        } else if fast_fs::copy_tree_fast(&src, &dst).is_ok() {
+                            ok_count += 1;
+                        } else {
+                            failed_count += 1;
+                        }
+                    }
                     if !moved_to_delete.is_empty() {
                         fast_fs::delete_paths_fast(&moved_to_delete);
                     }
+                    write_line(
+                        &writer,
+                        &format!(
+                            r#"{{"t":"transferdone","id":{job_id},"ok":{ok_count},"failed":{failed_count}}}"#
+                        ),
+                    );
                 }
                 if let Ok(entries) = read_dir_entries(&state.path, state.hidden) {
                     state.all_rows = entries;
@@ -1475,6 +1885,87 @@ fn run_backend() -> i32 {
                     state.emit_listing(&writer, 120, None, None);
                 }
                 flea::heap::give_back();
+            }
+            "menuaction" => {
+                let mut resolved_paths: Vec<String> = Vec::new();
+                if let Some(Json::Arr(arr)) = doc.get("paths") {
+                    for p in arr {
+                        if let Some(s) = p.as_str() {
+                            resolved_paths.push(s.to_string());
+                        }
+                    }
+                }
+                if resolved_paths.is_empty() {
+                    if let Some(Json::Arr(arr)) = doc.get("rows") {
+                        for item in arr {
+                            if let Json::Num(n) = item {
+                                if let Ok(idx) = n.parse::<usize>() {
+                                    if let Some(wp) = state.visible_win_path(idx) {
+                                        resolved_paths.push(win_to_flea(&wp));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let resolved_cursor = json_str(&doc, "cursorPath")
+                    .map(String::from)
+                    .or_else(|| {
+                        json_u64(&doc, "cursor")
+                            .and_then(|idx| state.visible_win_path(idx as usize))
+                            .map(|wp| win_to_flea(&wp))
+                    });
+                let (reply, mutated) = state.menu.handle(&doc, resolved_paths, resolved_cursor);
+                write_line(&writer, &reply);
+                if mutated {
+                    if let Ok(entries) = read_dir_entries(&state.path, state.hidden) {
+                        state.all_rows = entries;
+                        state.apply_sort_and_filter();
+                        state.emit_listing(&writer, 120, None, None);
+                    }
+                    flea::heap::give_back();
+                }
+            }
+            "archive" => {
+                let op = json_str(&doc, "op").unwrap_or("");
+                let job_id = state.alloc_job_id();
+                if op == "extract" {
+                    let archive_path = json_str(&doc, "path").unwrap_or("").to_string();
+                    let dest_path = json_str(&doc, "dest").unwrap_or("").to_string();
+                    archive::extract_async(
+                        job_id,
+                        archive_path,
+                        dest_path,
+                        Arc::clone(&writer),
+                        state.path.clone(),
+                    );
+                } else if op == "compress" {
+                    let mut paths = Vec::new();
+                    if let Some(Json::Arr(arr)) = doc.get("paths") {
+                        for p in arr {
+                            if let Some(s) = p.as_str() {
+                                paths.push(s.to_string());
+                            }
+                        }
+                    }
+                    let fmt = json_str(&doc, "format").unwrap_or("zip").to_string();
+                    let dest_path = json_str(&doc, "dest").unwrap_or("").to_string();
+                    archive::compress_async(
+                        job_id,
+                        paths,
+                        fmt,
+                        dest_path,
+                        Arc::clone(&writer),
+                        state.path.clone(),
+                    );
+                } else {
+                    write_line(
+                        &writer,
+                        &format!(
+                            r#"{{"t":"archivedone","id":{job_id},"ok":false,"verified":true,"err":"op must be compress or extract"}}"#
+                        ),
+                    );
+                }
             }
             "open" | "activate" => {
                 if let Some(p) = json_str(&doc, "path").and_then(flea_to_win) {
@@ -1490,8 +1981,7 @@ fn run_backend() -> i32 {
                 write_line(&writer, &format!(r#"{{"t":"tagstates","id":{id},"tags":[]}}"#));
             }
             "formats" => {
-                let id = json_u64(&doc, "id").unwrap_or(0);
-                write_line(&writer, &format!(r#"{{"t":"formats","id":{id},"formats":[]}}"#));
+                write_line(&writer, &archive::formats_line());
             }
             "clipGet" => {
                 let (clip_op, paths) = win32_clip_get_files();

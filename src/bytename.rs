@@ -46,7 +46,22 @@ pub fn path_text(path: &Path) -> Cow<'_, str> {
 // The exact path a text names. A component whose tail is not the canonical spelling keeps its NUL, so the OS refuses it.
 // Sample input: "/d/col\u{fffd}\u{0}636f6cff" answers the path /d/col<0xff>; "/d/a.txt" answers itself, borrowed.
 pub fn text_path(text: &str) -> Cow<'_, Path> {
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let bytes = text.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+        {
+            if bytes.len() == 3 {
+                return Cow::Owned(PathBuf::from(format!("{}\\", &text[1..])));
+            }
+            return Cow::Borrowed(Path::new(&text[1..]));
+        }
+        return Cow::Borrowed(Path::new(text));
+    }
+    #[cfg(all(not(unix), not(windows)))]
     {
         return Cow::Borrowed(Path::new(text));
     }

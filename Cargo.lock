@@ -1221,6 +1221,7 @@ dependencies = [
  "image",
  "libc",
  "memchr",
+ "png",
  "proptest",
  "regex",
  "regex-syntax",
