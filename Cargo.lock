@@ -1279,8 +1279,11 @@ dependencies = [
  "log",
  "omi",
  "png",
+ "raw-window-handle",
  "unicode-bidi",
  "unicode-segmentation",
+ "wayland-client",
+ "wayland-protocols",
  "windows-sys 0.59.0",
  "zbus",
 ]

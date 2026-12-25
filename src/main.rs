@@ -137,8 +137,6 @@ mod tiff_preview_fixtures;
 #[cfg(unix)]
 mod tui;
 #[cfg(unix)]
-mod udiskierule;
-#[cfg(unix)]
 mod uimigrate;
 #[cfg(unix)]
 mod uiplugins;
@@ -164,7 +162,7 @@ mod vulkan;
 #[cfg(unix)]
 use crate::backend::proto::error_line;
 #[cfg(unix)]
-use claims::{claim_both, claim_picker, icons, release_both};
+use claims::{claim_picker, default_command, icons, release_both};
 #[cfg(unix)]
 use std::io::{IsTerminal, Write as _};
 #[cfg(unix)]
@@ -334,15 +332,9 @@ fn main() {
         exit(code);
     }
 
-    // flea --default [off]: both per-user steps pacman cannot own, see docs/install.md.
-    if args.len() == 2 && args[1] == "--default" {
-        exit(claim_both());
-    }
-    if args.len() == 3 && args[1] == "--default" && args[2] == "off" {
-        exit(release_both());
-    }
-    if args.get(1).map(String::as_str) == Some("--default") {
-        usage("--default takes nothing, or off");
+    // flea --default [off] [--no-udiskie] and --udiskie [off]: the per-user steps pacman cannot own.
+    if matches!(args.get(1).map(String::as_str), Some("--default" | "--udiskie")) {
+        exit(default_command(&args));
     }
 
     // corner: an undocumented alias for --default off, kept out of usage on purpose.

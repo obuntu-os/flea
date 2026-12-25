@@ -116,6 +116,11 @@ pub mod trash_monitor;
 #[cfg(not(unix))]
 #[path = "platform/windows/trash_monitor.rs"]
 pub mod trash_monitor;
+#[cfg(unix)]
+pub mod udiskierule;
+#[cfg(not(unix))]
+#[path = "platform/windows/udiskierule.rs"]
+pub mod udiskierule;
 pub mod ui_logic_archive_flash;
 pub mod ui_logic_context_menus;
 pub mod ui_logic_custom_actions;

@@ -22,10 +22,14 @@ image = { version = "=0.25.10", default-features = false, features = ["png", "ti
 # Grapheme clusters, so a hint never wraps inside one character; in the lock through gpui.
 unicode-segmentation = "=1.13.3"
 unicode-bidi = "=0.3.18"
+# The picker's xdg-foreign parent, on gpui's own Wayland connection; all three (and wayland-backend/client_system) are in the lock through gpui.
+raw-window-handle = "=0.6.2"
 
 [target.'cfg(unix)'.dependencies]
 gpui = { workspace = true, features = ["wayland", "x11"] }
 gpui_platform = { workspace = true, features = ["multithreaded", "x11", "wayland"] }
+wayland-client = "=0.31.15"
+wayland-protocols = { version = "=0.32.13", features = ["client", "unstable"] }
 zbus = { version = "=5.19.0", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
