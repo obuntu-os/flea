@@ -9,7 +9,7 @@ rust-version.workspace = true
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [workspace]
-members = ["crates/flea-gui", "crates/flea-airdrop"]
+members = ["crates/flea-gui", "crates/flea-airdrop", "crates/flea-native-tests"]
 default-members = ["."]
 resolver = "2"
 
@@ -19,9 +19,10 @@ rust-version = "1.100.1"
 
 [workspace.dependencies]
 # Keep every fork revision together here; members inherit these declarations.
-gpui = { git = "https://github.com/thisisgm/gpui-omarchy", rev = "5658efd29a29232e9c16e992c8375c6ed83fa6ef", default-features = false, features = ["wayland", "x11", "image"] }
-gpui_devtools = { git = "https://github.com/thisisgm/gpui-omarchy", rev = "5658efd29a29232e9c16e992c8375c6ed83fa6ef" }
-gpui_platform = { git = "https://github.com/thisisgm/gpui-omarchy", rev = "5658efd29a29232e9c16e992c8375c6ed83fa6ef", default-features = false, features = ["multithreaded", "x11", "wayland"] }
+# osmund-os/gpui-omarchy keeps Linux Wayland/X11 + headless GPUI identical to upstream and restores Windows (D3D11 + DirectWrite) support.
+gpui = { git = "https://github.com/osmund-os/gpui-omarchy", rev = "0af56b605a291695fe5b2a492046b7f86c738656", default-features = false, features = ["image"] }
+gpui_devtools = { git = "https://github.com/osmund-os/gpui-omarchy", rev = "0af56b605a291695fe5b2a492046b7f86c738656" }
+gpui_platform = { git = "https://github.com/osmund-os/gpui-omarchy", rev = "0af56b605a291695fe5b2a492046b7f86c738656", default-features = false }
 
 [lib]
 path = "src/lib.rs"
@@ -41,19 +42,39 @@ sha2 = "0.10"
 swash = { version = "=0.2.10", default-features = false, features = ["std", "render"] }
 unicode-normalization = "0.1.25"
 unicode-bidi = "=0.3.18"
-x11rb = { version = "=0.13.2", default-features = false, features = ["xfixes"] }
 icu_properties = { version = "=2.3.0", default-features = false, features = ["compiled_data"] }
 # Edits user TOML in place while retaining comments and formatting.
 toml_edit = { version = "=0.25.17", default-features = false, features = ["parse", "display"] }
 
+[target.'cfg(unix)'.dependencies]
+x11rb = { version = "=0.13.2", default-features = false, features = ["xfixes"] }
 # Linux descriptor-relative file operations use the target's stat layout.
 libc = "=0.2.191"
 # Safe calls for a folder's access list; already in the lock through x11rb, so no new crate version.
 rustix = { version = "=1.1.6", default-features = false, features = ["std", "fs"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_IO",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
 [dev-dependencies]
+png = "0.18.1"
 image = { version = "=0.25.10", default-features = false }
 proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
+
+[target.'cfg(unix)'.dev-dependencies]
 rustix = { version = "=1.1.6", default-features = false, features = ["process"] }
 
 [features]
@@ -100,10 +121,20 @@ strip = true
 codegen-units = 1
 
 [profile.release.package.flea-gui]
-opt-level = "s"
+opt-level = 3
 
 [profile.release.package."*"]
 opt-level = "s"
+
+# Keep Windows GPUI D3D11 + Win32 platform hot paths at full speed (matching Linux gpui_renderer_wgpu)
+[profile.release.package.gpui]
+opt-level = 3
+
+[profile.release.package.gpui_platform_windows]
+opt-level = 3
+
+[profile.release.package.gpui_renderer_d3d11]
+opt-level = 3
 
 # Keep the search and sort paths at the workspace's speed setting.
 [profile.release.package.regex]

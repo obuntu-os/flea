@@ -212,6 +212,8 @@ impl Shell {
         let at = input.ms(now, stamp);
         let consumed = input.kinetic.wheel(&mut axis, wheel, at, reduced);
         input.apply_axis(&mut host.pane, axis);
+        // On Windows, apply wheel scroll directly in 1 frame (zero 180ms lag behind rapid wheel/touchpad ticks).
+        #[cfg(not(windows))]
         if wheel.angle != 0. && !reduced && host.pane.scroll_y != before {
             input.glide = Some(Glide {
                 from,
@@ -219,6 +221,8 @@ impl Shell {
                 elapsed: 0.,
             });
         }
+        #[cfg(windows)]
+        let _ = from;
         // The wheel lands under the pointer, so the row the scroll brings there takes the hover once the frame is drawn.
         input.pointer_origin = true;
         input.surface_pointer = Some(event.position);
