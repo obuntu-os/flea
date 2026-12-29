@@ -27,11 +27,19 @@ pub(crate) fn reset_path_compares() {
     PATH_COMPARES.with(|c| c.set(0));
 }
 
-// The raw path of one row, yielded byte by byte from the root without building it.
+const STACK_DEPTH: usize = 32;
+
+#[derive(Clone, Copy)]
+enum Chain<'a> {
+    Stack(&'a [u32]),
+    Deep(u32),
+}
+
+// The raw path of one row, yielded byte by byte from the first diverging ancestor without allocating.
 #[derive(Clone)]
 struct PathBytes<'a> {
     index: &'a Index,
-    parent: u32,
+    chain: Chain<'a>,
     leaf: u32,
     remaining: usize,
     bytes: &'a [u8],
@@ -39,11 +47,36 @@ struct PathBytes<'a> {
 }
 
 impl<'a> PathBytes<'a> {
-    fn part(index: &'a Index, mut parent: u32, levels: usize) -> &'a [u8] {
-        for _ in 0..levels {
-            parent = index.blocks.record(parent).1;
+    fn component(&self, level: usize) -> &'a [u8] {
+        match self.chain {
+            Chain::Stack(dirs) => self
+                .index
+                .names
+                .get(self.index.blocks.record(dirs[level]).0),
+            Chain::Deep(mut parent) => {
+                for _ in 0..level {
+                    parent = self.index.blocks.record(parent).1;
+                }
+                self.index.names.get(self.index.blocks.record(parent).0)
+            }
         }
-        index.names.get(index.blocks.record(parent).0)
+    }
+
+    fn from_chain(index: &'a Index, chain: Chain<'a>, remaining: usize, leaf: u32) -> Self {
+        let mut iter = Self {
+            index,
+            chain,
+            leaf,
+            remaining,
+            bytes: &[],
+            at: 0,
+        };
+        iter.bytes = if remaining == 0 {
+            index.names.get(leaf)
+        } else {
+            iter.component(remaining - 1)
+        };
+        iter
     }
 
     fn new(index: &'a Index, row: usize) -> Self {
@@ -54,19 +87,7 @@ impl<'a> PathBytes<'a> {
             remaining += 1;
             parent = index.blocks.record(parent).1;
         }
-        let bytes = if remaining == 0 {
-            index.names.get(row.name)
-        } else {
-            Self::part(index, row_parent, remaining - 1)
-        };
-        Self {
-            index,
-            parent: row_parent,
-            leaf: row.name,
-            remaining,
-            bytes,
-            at: 0,
-        }
+        Self::from_chain(index, Chain::Deep(row_parent), remaining, row.name)
     }
 }
 
@@ -85,11 +106,24 @@ impl Iterator for PathBytes<'_> {
         self.bytes = if self.remaining == 0 {
             self.index.names.get(self.leaf)
         } else {
-            Self::part(self.index, self.parent, self.remaining - 1)
+            self.component(self.remaining - 1)
         };
         self.at = 0;
         Some(b'/')
     }
+}
+
+fn collect_dirs(index: &Index, mut parent: u32, buf: &mut [u32; STACK_DEPTH]) -> Option<usize> {
+    let mut len = 0;
+    while parent != EMPTY {
+        if len == STACK_DEPTH {
+            return None;
+        }
+        buf[len] = parent;
+        len += 1;
+        parent = index.blocks.record(parent).1;
+    }
+    Some(len)
 }
 
 // One digit run: an iterator at its first significant digit and the significant length, one for an all-zero run.
@@ -141,7 +175,7 @@ fn natural(a: PathBytes<'_>, b: PathBytes<'_>) -> CmpOrdering {
     }
 }
 
-// Same parent: the identical raw prefix ends in a slash, so the basenames decide exactly as the full paths would.
+// Same parent or shared ancestor prefix: identical raw bytes ending in '/', so only the diverging tail decides.
 fn path_order(index: &Index, a: usize, b: usize) -> CmpOrdering {
     #[cfg(test)]
     PATH_COMPARES.with(|c| c.set(c.get() + 1));
@@ -155,7 +189,23 @@ fn path_order(index: &Index, a: usize, b: usize) -> CmpOrdering {
             index.names.get(right.name),
         );
     }
-    let (a, b) = (PathBytes::new(index, a), PathBytes::new(index, b));
+    let (mut dirs_a, mut dirs_b) = ([0u32; STACK_DEPTH], [0u32; STACK_DEPTH]);
+    let (a, b) = match (
+        collect_dirs(index, left.parent(), &mut dirs_a),
+        collect_dirs(index, right.parent(), &mut dirs_b),
+    ) {
+        (Some(da), Some(db)) => {
+            let mut common = 0;
+            while common < da && common < db && dirs_a[da - 1 - common] == dirs_b[db - 1 - common] {
+                common += 1;
+            }
+            (
+                PathBytes::from_chain(index, Chain::Stack(&dirs_a[..da]), da - common, left.name),
+                PathBytes::from_chain(index, Chain::Stack(&dirs_b[..db]), db - common, right.name),
+            )
+        }
+        _ => (PathBytes::new(index, a), PathBytes::new(index, b)),
+    };
     natural(a.clone(), b.clone()).then_with(|| a.cmp(b))
 }
 

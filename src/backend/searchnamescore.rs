@@ -23,6 +23,10 @@ impl Worker {
         }
     }
 
+    pub(super) fn bits_mut(&mut self) -> &mut Bits {
+        &mut self.bits
+    }
+
     pub(super) fn score(
         &mut self,
         matcher: &Matcher,
@@ -60,13 +64,27 @@ impl Worker {
     }
 
     fn score_one(&mut self, matcher: &Matcher, index: &Index, id: u32) -> (i32, Own) {
-        let (score, own) = matcher.name_own(
-            index.names.get(id),
-            &mut self.letters,
-            &mut self.state,
-            &mut self.edits,
-            &mut self.bits,
-        );
+        let (score, own) = if matcher.defer {
+            // Defer basename + lift DP to resolve() while keeping bitmask PREFIX/WORD/subsequence detection in Pass 1.
+            (
+                matcher.name_deferred(
+                    index.names.get(id),
+                    &mut self.letters,
+                    &mut self.state,
+                    &mut self.edits,
+                    &mut self.bits,
+                ),
+                None,
+            )
+        } else {
+            matcher.name_own(
+                index.names.get(id),
+                &mut self.letters,
+                &mut self.state,
+                &mut self.edits,
+                &mut self.bits,
+            )
+        };
         let (score, own) = (score.unwrap_or(NO_SCORE), own.unwrap_or(Own::NONE));
         // The DP budget counts a scored NAME row; a deferred name's own score comes with its class read.
         #[cfg(test)]

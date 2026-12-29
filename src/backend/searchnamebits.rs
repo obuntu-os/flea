@@ -129,6 +129,9 @@ impl Filter<'_> {
                 let missing = !columns[class];
                 two |= one & missing;
                 one |= missing;
+                if (present & !two) == 0 {
+                    return unknown;
+                }
             }
             present &= !two;
         } else {
@@ -137,6 +140,9 @@ impl Filter<'_> {
                 three |= two & missing;
                 two |= one & missing;
                 one |= missing;
+                if (present & !three) == 0 {
+                    return unknown;
+                }
             }
             present &= !three;
         }

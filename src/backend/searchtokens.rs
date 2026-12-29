@@ -1,4 +1,4 @@
-use super::{searchpool, Index, Row, Rows, Scratch};
+use super::{searchpool, Index, Row, Rows};
 use crate::backend::searchbits;
 use crate::backend::searchmatch::{fold, subsequence_reach, Letter, Matcher};
 use std::ops::Range;
@@ -77,55 +77,107 @@ impl Tokens {
         rows: Rows<'_>,
         chunk: Range<usize>,
     ) -> Vec<(i32, u32)> {
-        let mut raw = Scratch::default();
-        let mut path = Vec::new();
-        let mut reach = vec![0; self.terms.len()];
-        let mut parent = None;
-        let score = |(row, entry): (u32, &Row)| {
+        let mut cache = DirCache::new(self.terms.len());
+        let mut name_letters = Vec::new();
+        let mut cross = Vec::new();
+        let postings = index.postings.as_ref();
+        let mut score = |(row, entry): (u32, &Row)| -> Option<(i32, u32)> {
             let entry_parent = entry.parent();
-            let name_bits = index.names.bits(entry.name as usize);
-            if !searchbits::possible(self.bits, name_bits | index.blocks.bits(entry_parent), 0) {
+            if cache.dir != Some(entry_parent) {
+                cache.enter(entry_parent, index, postings, self.bits);
+            }
+            if !cache.flag(DIR_POSSIBLE) {
                 return None;
             }
-            if parent != Some(entry_parent) {
-                parent = Some(entry_parent);
-                index.blocks.ancestors(entry_parent, &mut raw.ancestors);
-                for (term, at) in self.terms.iter().zip(&mut reach) {
-                    *at = 0;
-                    for &name in raw.ancestors.iter().rev() {
-                        *at = subsequence_reach(&term.needle, index.names.get(name), *at);
-                        *at += usize::from(term.needle.get(*at) == Some(&'/'));
-                    }
-                }
+            let name_bits = index.names.bits(entry.name as usize);
+            if !searchbits::possible(self.bits, name_bits | cache.dir_bits, 0) {
+                return None;
+            }
+            if !cache.flag(DIR_REACH) {
+                cache.fill_reach(entry_parent, index, &self.terms);
             }
             let name = index.names.get(entry.name);
-            if self.terms.iter().zip(&reach).any(|(term, &at)| {
+            if self.terms.iter().zip(&cache.reach).any(|(term, &at)| {
                 !searchbits::possible(term.suffix_bits[at], name_bits, 0)
                     || subsequence_reach(&term.needle, name, at) != term.needle.len()
             }) {
                 return None;
             }
-            fold(index.raw_into(row as usize, &mut raw), &mut path);
-            let base = path
-                .iter()
-                .rposition(|c| c.lower == '/')
-                .map_or(0, |at| at + 1);
-            self.rank(matcher, &path, base, index.is_dir(row as usize))
-                .map(|score| (score, row))
+            if !cache.flag(DIR_RANK) {
+                cache.fill_rank(entry_parent, index, matcher, &self.terms);
+            }
+            fold(name, &mut name_letters);
+            self.rank_cached(
+                matcher,
+                &cache,
+                &name_letters,
+                &mut cross,
+                index.is_dir(row as usize),
+            )
+            .map(|score| (score, row))
         };
         match rows {
             Rows::All(_) => {
                 let ids = chunk.start as u32..chunk.end as u32;
-                ids.zip(&index.rows[chunk]).filter_map(score).collect()
+                ids.zip(&index.rows[chunk]).filter_map(&mut score).collect()
             }
             Rows::Subset(subset) => subset[chunk]
                 .iter()
                 .map(|&row| (row, &index.rows[row as usize]))
-                .filter_map(score)
+                .filter_map(&mut score)
                 .collect(),
         }
     }
 
+    fn rank_cached(
+        &self,
+        matcher: &Matcher,
+        cache: &DirCache,
+        name: &[Letter],
+        cross: &mut Vec<Letter>,
+        dir: bool,
+    ) -> Option<i32> {
+        if let Some(score) = matcher.literal_name(name) {
+            return Some(score);
+        }
+        let literal_name = match_text(name, &matcher.needle);
+        if literal_name >= SUBSTRING || cache.flag(DIR_LITERAL) {
+            return Some(LITERAL + literal_name);
+        }
+        let qlen = matcher.needle.len();
+        if qlen > 1 && !cache.parent_letters.is_empty() {
+            let take_left = cache.parent_letters.len().min(qlen - 1);
+            let take_right = name.len().min(qlen - 1);
+            cross.clear();
+            cross.extend_from_slice(&cache.parent_letters[cache.parent_letters.len() - take_left..]);
+            cross.extend_from_slice(&name[..take_right]);
+            if match_text(cross, &matcher.needle) >= SUBSTRING {
+                return Some(LITERAL + literal_name);
+            }
+        }
+
+        let mut earlier = 0;
+        let (last, first) = self.terms.split_last()?;
+        for (term, &context) in first.iter().zip(&cache.parent_earlier) {
+            let leaf = match_text(name, &term.needle);
+            earlier += context.max(leaf) + i32::from(context == STEM) * CONTEXT_STEM_BONUS;
+        }
+
+        let leaf = match_text(name, &last.needle);
+        let score = if !dir && leaf < SUBSTRING && cache.parent_primary == STEM {
+            PRIMARY_LEAF_WEIGHT * STEM
+        } else if leaf >= SUBSTRING {
+            // Shorter stem completions beat longer completions inside each match tier.
+            PRIMARY_LEAF_WEIGHT * leaf + COMPLETION_LENGTH_CAP.saturating_sub(name.len()) as i32
+        } else {
+            cache.parent_last.max(leaf * WEAK_LEAF_WEIGHT)
+        };
+        let context = earlier / first.len().max(1) as i32;
+        let directory = if dir { DIRECTORY_PENALTY } else { 0 };
+        Some(AND + score + context - directory)
+    }
+
+    #[cfg(test)]
     fn rank(&self, matcher: &Matcher, path: &[Letter], base: usize, dir: bool) -> Option<i32> {
         let (parents, name) = path.split_at(base);
         if let Some(score) = matcher.literal_name(name) {
@@ -135,15 +187,13 @@ impl Tokens {
         if literal_name >= SUBSTRING || match_text(path, &matcher.needle) >= SUBSTRING {
             return Some(LITERAL + literal_name);
         }
-
-        let mut earlier = 0;
         let (last, first) = self.terms.split_last()?;
+        let mut earlier = 0;
         for term in first {
             let context = match_text(parents, &term.needle);
             let leaf = match_text(name, &term.needle);
             earlier += context.max(leaf) + i32::from(context == STEM) * CONTEXT_STEM_BONUS;
         }
-
         let last = &last.needle;
         let leaf = match_text(name, last);
         let primary_parent = parents
@@ -153,15 +203,112 @@ impl Tokens {
         let score = if !dir && leaf < SUBSTRING && primary_parent == STEM {
             PRIMARY_LEAF_WEIGHT * STEM
         } else if leaf >= SUBSTRING {
-            // Shorter stem completions beat longer completions inside each match tier.
             PRIMARY_LEAF_WEIGHT * leaf + COMPLETION_LENGTH_CAP.saturating_sub(name.len()) as i32
         } else {
-            let context = match_text(parents, last);
-            context.max(leaf * WEAK_LEAF_WEIGHT)
+            match_text(parents, last).max(leaf * WEAK_LEAF_WEIGHT)
         };
-        let context = earlier / first.len().max(1) as i32;
-        let directory = if dir { DIRECTORY_PENALTY } else { 0 };
-        Some(AND + score + context - directory)
+        Some(AND + score + earlier / first.len().max(1) as i32 - if dir { DIRECTORY_PENALTY } else { 0 })
+    }
+}
+
+const DIR_POSSIBLE: u8 = 1;
+const DIR_REACH: u8 = 2;
+const DIR_RANK: u8 = 4;
+const DIR_LITERAL: u8 = 8;
+
+struct DirCache {
+    dir: Option<u32>,
+    dir_bits: u64,
+    flags: u8,
+    ancestors: Vec<u32>,
+    reach: Vec<usize>,
+    parent_raw: Vec<u8>,
+    parent_letters: Vec<Letter>,
+    parent_earlier: Vec<i32>,
+    parent_last: i32,
+    parent_primary: i32,
+}
+
+impl DirCache {
+    fn new(terms: usize) -> Self {
+        Self {
+            dir: None,
+            dir_bits: 0,
+            flags: 0,
+            ancestors: Vec::new(),
+            reach: vec![0; terms],
+            parent_raw: Vec::new(),
+            parent_letters: Vec::new(),
+            parent_earlier: Vec::new(),
+            parent_last: 0,
+            parent_primary: 0,
+        }
+    }
+
+    #[inline]
+    fn flag(&self, bit: u8) -> bool {
+        self.flags & bit != 0
+    }
+
+    fn enter(
+        &mut self,
+        dir: u32,
+        index: &Index,
+        postings: Option<&super::postings::Postings>,
+        query_bits: u64,
+    ) {
+        self.dir = Some(dir);
+        self.dir_bits = index.blocks.bits(dir);
+        let possible = match postings {
+            Some(postings) if dir != super::EMPTY => {
+                searchbits::possible(query_bits, self.dir_bits | postings.leaf_bits(dir as usize), 0)
+            }
+            _ => true,
+        };
+        self.flags = if possible { DIR_POSSIBLE } else { 0 };
+    }
+
+    fn fill_reach(&mut self, dir: u32, index: &Index, terms: &[Token]) {
+        self.flags |= DIR_REACH;
+        index.blocks.ancestors(dir, &mut self.ancestors);
+        for (term, at) in terms.iter().zip(&mut self.reach) {
+            *at = 0;
+            for &name in self.ancestors.iter().rev() {
+                *at = subsequence_reach(&term.needle, index.names.get(name), *at);
+                *at += usize::from(term.needle.get(*at) == Some(&'/'));
+            }
+        }
+    }
+
+    fn fill_rank(&mut self, dir: u32, index: &Index, matcher: &Matcher, terms: &[Token]) {
+        self.flags |= DIR_RANK;
+        self.parent_raw.clear();
+        if dir != super::EMPTY {
+            for &name in self.ancestors.iter().rev() {
+                self.parent_raw.extend_from_slice(index.names.get(name));
+                self.parent_raw.push(b'/');
+            }
+        }
+        fold(&self.parent_raw, &mut self.parent_letters);
+        if match_text(&self.parent_letters, &matcher.needle) >= SUBSTRING {
+            self.flags |= DIR_LITERAL;
+        }
+        self.parent_earlier.clear();
+        if let Some((last, first)) = terms.split_last() {
+            for term in first {
+                self.parent_earlier
+                    .push(match_text(&self.parent_letters, &term.needle));
+            }
+            self.parent_last = match_text(&self.parent_letters, &last.needle);
+            self.parent_primary = self
+                .parent_letters
+                .get(..self.parent_letters.len().saturating_sub(1))
+                .and_then(|parents| parents.rsplit(|c| c.lower == '/').next())
+                .map_or(0, |part| match_text(part, &last.needle));
+        } else {
+            self.parent_last = 0;
+            self.parent_primary = 0;
+        }
     }
 }
 

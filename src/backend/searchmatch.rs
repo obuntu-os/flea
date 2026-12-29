@@ -303,6 +303,34 @@ impl Matcher {
         (self.name_bytes(bytes, letters, state, edits), None)
     }
 
+    // Pass 1 fast path when deferring: keeps bitmask PREFIX/WORD/subsequence/LOOSE detection while skipping the double DP.
+    pub(crate) fn name_deferred(
+        &self,
+        bytes: &[u8],
+        letters: &mut Vec<Letter>,
+        state: &mut State,
+        edits: &mut super::searchtypo::Scratch,
+        bits: &mut ascii::Bits,
+    ) -> Option<i32> {
+        if let (Some(_), Some(lanes)) = (self.ascii.as_ref(), self.lanes.as_deref())
+            && let Some(scored) = bytes
+                .is_ascii()
+                .then(|| ascii::name_pass1(self, lanes, bytes, letters, edits, bits))
+                .flatten()
+        {
+            return scored;
+        }
+        self.name_bytes(bytes, letters, state, edits)
+    }
+
+    pub(crate) fn ascii_own(&self, bytes: &[u8], bits: &mut ascii::Bits) -> Option<ascii::Own> {
+        let lanes = self.lanes.as_deref()?;
+        bytes
+            .is_ascii()
+            .then(|| ascii::own_only(self, lanes, bytes, bits))
+            .flatten()
+    }
+
     pub(crate) fn reach(&self, bytes: &[u8], at: usize) -> usize {
         subsequence_reach(&self.needle, bytes, at)
     }

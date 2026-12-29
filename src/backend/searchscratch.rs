@@ -175,11 +175,7 @@ impl QueryScratch {
         let (count, generation) = (self.names.len(), self.generation);
         let threads = self.threads(count);
         let chunk = count.div_ceil(threads).next_multiple_of(GROUP_NAMES);
-        let groups = if index.postings.is_some() {
-            count.div_ceil(GROUP_NAMES)
-        } else {
-            0
-        };
+        let groups = count.div_ceil(GROUP_NAMES);
         self.matched.resize(groups, 0);
         let (scored, real) = if threads == 1 {
             self.workers[0].score_slots(
@@ -256,6 +252,24 @@ impl QueryScratch {
                     .map(move |at| (group * GROUP_NAMES + at) as u32)
             })
         })
+    }
+
+    // Lazily populate Own scores only for unique PENDING_NAME ids that actually reach resolve().
+    pub(super) fn fill_pending_own(&mut self, matcher: &Matcher, index: &Index, hits: &[(i32, u32)]) {
+        if self.workers.is_empty() {
+            self.workers.push(Worker::new());
+        }
+        let (bits, generation) = (self.workers[0].bits_mut(), self.generation);
+        for &(score, row) in hits {
+            if score != PENDING_NAME { continue; }
+            let id = index.rows[row as usize].name;
+            let Some(slot) = self.names.get_mut(id as usize) else { continue; };
+            if slot.generation == generation && slot.score == PENDING_NAME && slot.own.is_none()
+                && let Some(own) = matcher.ascii_own(index.names.get(id), bits)
+            {
+                slot.own = own;
+            }
+        }
     }
 
     // The name slots, lent to resolve while the scratch serves as its parent cache.

@@ -67,11 +67,14 @@ pub(super) fn name(
         return Some(matcher.prefix_score(hay));
     }
     let mut matched = 0;
+    let q0 = query[0];
+    let qlen = query.len();
     for at in 0..bytes.len() {
-        if hay.lower(at) as u8 == query[0] && at > 0 && hay.boundary(at) && prefix(at) {
+        let lower = bytes[at].to_ascii_lowercase();
+        if lower == q0 && at > 0 && hay.boundary(at) && prefix(at) {
             return Some(matcher.compact(WORD, bytes.len()));
         }
-        if query.get(matched).copied() == Some(hay.lower(at) as u8) {
+        if matched < qlen && query[matched] == lower {
             matched += 1;
         }
     }
@@ -174,19 +177,7 @@ impl Own {
 // A dead DP cell, low enough that a gap or run added to it stays far under every live one.
 const NONE: i32 = i32::MIN / 4;
 
-// `name` for a name of at most MASK_BITS bytes, read once into a mask per query letter; with defer a subsequence gets its Own.
-pub(super) fn name_own(
-    matcher: &Matcher,
-    lanes: &[u64; 256],
-    bytes: &[u8],
-    letters: &mut Vec<Letter>,
-    edits: &mut crate::backend::searchtypo::Scratch,
-    bits: &mut Bits,
-) -> Option<(Option<i32>, Option<Own>)> {
-    let m = matcher.needle.len();
-    if m == 0 || bytes.len() > MASK_BITS {
-        return None;
-    }
+fn scatter_masks(m: usize, lanes: &[u64; 256], bytes: &[u8], bits: &mut Bits) -> u64 {
     bits.masks[..m].fill(0);
     let mut starts = 0u64;
     for (at, &byte) in bytes.iter().enumerate() {
@@ -203,7 +194,78 @@ pub(super) fn name_own(
             hits &= hits - 1;
         }
     }
-    Some(match scored(matcher, starts, Ascii(bytes), bits) {
+    starts
+}
+
+enum Class { Decided(i32), NoSubseq, Pending }
+
+#[inline]
+fn classify_masks(matcher: &Matcher, starts: u64, name: Ascii<'_>, masks: &[u64]) -> Class {
+    let mut run = !0u64;
+    for (k, mask) in masks.iter().enumerate() { run &= mask >> k; }
+    if run & 1 != 0 { return Class::Decided(matcher.prefix_score(name)); }
+    if run & starts & !1 != 0 { return Class::Decided(matcher.compact(WORD, name.len())); }
+    let mut after = !0u64;
+    for mask in masks {
+        let open = mask & after;
+        if open == 0 { return Class::NoSubseq; }
+        after = (!0u64).checked_shl(open.trailing_zeros() + 1).unwrap_or(0);
+    }
+    matcher.loose_score(name).map_or(Class::Pending, Class::Decided)
+}
+
+// Fast bitmask classification for Pass 1 when deferring: skips the double DP on PENDING_NAME survivors.
+pub(super) fn name_pass1(
+    matcher: &Matcher,
+    lanes: &[u64; 256],
+    bytes: &[u8],
+    letters: &mut Vec<Letter>,
+    edits: &mut crate::backend::searchtypo::Scratch,
+    bits: &mut Bits,
+) -> Option<Option<i32>> {
+    let m = matcher.needle.len();
+    if m == 0 || bytes.len() > MASK_BITS {
+        return None;
+    }
+    let starts = scatter_masks(m, lanes, bytes, bits);
+    Some(match classify_masks(matcher, starts, Ascii(bytes), &bits.masks[..m]) {
+        Class::Decided(score) => Some(score),
+        Class::NoSubseq => typo(matcher, bytes, letters, edits),
+        Class::Pending => Some(PENDING_NAME),
+    })
+}
+
+// Compute `Own` lazily in resolve() for a PENDING_NAME ASCII basename of at most MASK_BITS bytes.
+pub(super) fn own_only(
+    matcher: &Matcher,
+    lanes: &[u64; 256],
+    bytes: &[u8],
+    bits: &mut Bits,
+) -> Option<Own> {
+    let m = matcher.needle.len();
+    if m == 0 || bytes.len() > MASK_BITS {
+        return None;
+    }
+    let starts = scatter_masks(m, lanes, bytes, bits);
+    let (score, lift) = scored(matcher, starts, Ascii(bytes), bits, true)?;
+    (score < WORD && score != LOOSE).then(|| Own::new(score, lift))
+}
+
+// `name` for a name of at most MASK_BITS bytes, read once into a mask per query letter; with defer a subsequence gets its Own.
+pub(super) fn name_own(
+    matcher: &Matcher,
+    lanes: &[u64; 256],
+    bytes: &[u8],
+    letters: &mut Vec<Letter>,
+    edits: &mut crate::backend::searchtypo::Scratch,
+    bits: &mut Bits,
+) -> Option<(Option<i32>, Option<Own>)> {
+    let m = matcher.needle.len();
+    if m == 0 || bytes.len() > MASK_BITS {
+        return None;
+    }
+    let starts = scatter_masks(m, lanes, bytes, bits);
+    Some(match scored(matcher, starts, Ascii(bytes), bits, matcher.defer) {
         Some((LOOSE, _)) => (Some(LOOSE), None),
         Some((score, lift)) if score < WORD && matcher.defer => {
             (Some(PENDING_NAME), Some(Own::new(score, lift)))
@@ -213,8 +275,14 @@ pub(super) fn name_own(
     })
 }
 
-// The run class `name` finds, else advance_lanes' basename DP and the lift DP (NONE for one letter); None for no subsequence.
-fn scored(matcher: &Matcher, starts: u64, name: Ascii<'_>, bits: &mut Bits) -> Option<(i32, i32)> {
+// The run class `name` finds, else advance_lanes' basename DP and (when `need_lift`) the lift DP; None for no subsequence.
+fn scored(
+    matcher: &Matcher,
+    starts: u64,
+    name: Ascii<'_>,
+    bits: &mut Bits,
+    need_lift: bool,
+) -> Option<(i32, i32)> {
     let Bits {
         masks,
         prev,
@@ -223,26 +291,10 @@ fn scored(matcher: &Matcher, starts: u64, name: Ascii<'_>, bits: &mut Bits) -> O
         lift_cur,
     } = bits;
     let masks = &masks[..matcher.needle.len()];
-    let mut run = !0u64;
-    for (k, mask) in masks.iter().enumerate() {
-        run &= mask >> k;
-    }
-    if run & 1 != 0 {
-        return Some((matcher.prefix_score(name), NONE));
-    }
-    if run & starts & !1 != 0 {
-        return Some((matcher.compact(WORD, name.len()), NONE));
-    }
-    let mut after = !0u64;
-    for mask in masks {
-        let open = mask & after;
-        if open == 0 {
-            return None;
-        }
-        after = (!0u64).checked_shl(open.trailing_zeros() + 1).unwrap_or(0);
-    }
-    if let Some(score) = matcher.loose_score(name) {
-        return Some((score, NONE));
+    match classify_masks(matcher, starts, name, masks) {
+        Class::Decided(score) => return Some((score, NONE)),
+        Class::NoSubseq => return None,
+        Class::Pending => {}
     }
     let acronym = acronym_len(masks.len());
     let mut ages = [0; MASK_BITS + 1];
@@ -286,7 +338,9 @@ fn scored(matcher: &Matcher, starts: u64, name: Ascii<'_>, bits: &mut Bits) -> O
             while earlier != 0 && earlier.trailing_zeros() < at {
                 let p = earlier.trailing_zeros();
                 best = best.max(prev[p as usize] + age(p + 1));
-                lift_best = lift_best.max(lift_prev[p as usize] + age(p + 1));
+                if need_lift {
+                    lift_best = lift_best.max(lift_prev[p as usize] + age(p + 1));
+                }
                 earlier &= earlier - 1;
             }
             // A dead column stays under NONE / 2 through every gap and run, so one test keeps it dead.
@@ -302,16 +356,20 @@ fn scored(matcher: &Matcher, starts: u64, name: Ascii<'_>, bits: &mut Bits) -> O
             } else {
                 from + bonus(at)
             };
-            let lift_joined = if ran {
-                lift_prev[at as usize - 1] + RUN_BONUS
-            } else {
-                NONE
-            };
-            lift_cur[at as usize] = (lift_best - age(at)).max(lift_joined) + bonus(at);
+            if need_lift {
+                let lift_joined = if ran {
+                    lift_prev[at as usize - 1] + RUN_BONUS
+                } else {
+                    NONE
+                };
+                lift_cur[at as usize] = (lift_best - age(at)).max(lift_joined) + bonus(at);
+            }
             each &= each - 1;
         }
         std::mem::swap(prev, cur);
-        std::mem::swap(lift_prev, lift_cur);
+        if need_lift {
+            std::mem::swap(lift_prev, lift_cur);
+        }
     }
     let (mut hit, mut lift, mut each) = (NONE, NONE, masks[masks.len() - 1]);
     while each != 0 {

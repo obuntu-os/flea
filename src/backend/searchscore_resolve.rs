@@ -150,6 +150,9 @@ pub(crate) fn resolve(
     hits: &mut [(i32, u32)],
 ) {
     let pending = hits.iter().filter(|hit| hit.0 < 0).count();
+    if pending > 0 {
+        scratch.fill_pending_own(matcher, index, hits);
+    }
     // Each thread builds the parent states it reads, so the rows split across the name scorer's threads.
     let threads = scratch.threads(pending);
     let owned = scratch.lend_names();

@@ -11,14 +11,24 @@ impl QueryScratch {
         let chunk = rows.len().div_ceil(threads);
         if self.row_workers.len() < threads { self.row_workers.resize_with(threads, Default::default); }
         let (names, body, generation) = (&self.names, &body, self.generation);
+        let matched = self.whole.then_some(self.matched.as_slice());
         let jobs = (0..rows.len()).step_by(chunk).zip(&mut self.row_workers);
         let mut parts = searchpool::run(jobs.map(|(start, (cache, temps))| {
             move || {
                 cache.dir = None;
                 let end = (start + chunk).min(rows.len());
-                let mut hits = Vec::with_capacity(end - start);
+                let mut hits = Vec::with_capacity((end - start).min(1024));
                 for row in rows.iter(start..end) {
-                    let name = names[index.rows[row as usize].name as usize].current_score(generation);
+                    let id = index.rows[row as usize].name as usize;
+                    let name = if let Some(words) = matched {
+                        if (words[id >> 6] >> (id & 63)) & 1 != 0 {
+                            names[id].current_score(generation)
+                        } else {
+                            None
+                        }
+                    } else {
+                        names[id].current_score(generation)
+                    };
                     if let Some(score) = body(cache, temps, row, name) {
                         hits.push((score, row));
                     }
