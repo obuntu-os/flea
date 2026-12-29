@@ -65,30 +65,40 @@ pub fn names_field<'a>(
     format!(r#", "names":[{}]"#, names.join(","))
 }
 
-// Skips any "<key>": that falls inside a string value.
+// Skips any "<key>": that falls inside a string value using a two-state scan with O(1) length-gate rejection.
 fn value_start(line: &str, key: &str) -> Option<usize> {
     #[cfg(test)]
     LOOKUPS.with(|lookups| lookups.set(lookups.get() + 1));
     let bytes = line.as_bytes();
+    let key = key.as_bytes();
+    let klen = key.len();
+    let len = bytes.len();
     let mut i = 0;
-    let mut in_string = false;
-    let mut escaped = false;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if escaped {
-            escaped = false;
-        } else if c == b'\\' && in_string {
-            escaped = true;
-        } else if c == b'"' {
-            if !in_string
-                && let Some(rest) = bytes[i + 1..].strip_prefix(key.as_bytes())
-                && rest.starts_with(b"\":")
-            {
-                return Some(bytes.len() - rest.len() + 2);
-            }
-            in_string = !in_string;
+    while i < len {
+        if bytes[i] != b'"' {
+            i += 1;
+            continue;
         }
-        i += 1;
+        let body = i + 1;
+        let close = body + klen;
+        if close + 1 < len
+            && bytes[close] == b'"'
+            && bytes[close + 1] == b':'
+            && &bytes[body..close] == key
+        {
+            return Some(close + 2);
+        }
+        i = body;
+        while i < len {
+            let b = bytes[i];
+            i += 1;
+            if b == b'"' {
+                break;
+            }
+            if b == b'\\' {
+                i += 1;
+            }
+        }
     }
     None
 }
@@ -109,9 +119,20 @@ pub fn field_str(line: &str, key: &str) -> Option<String> {
 
 pub fn field_usize(line: &str, key: &str) -> Option<usize> {
     let start = value_start(line, key)?;
-    let rest = line[start..].trim_start();
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse().ok()
+    let bytes = line.as_bytes();
+    let mut i = start;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let first = i;
+    let mut val = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        val = val
+            .checked_mul(10)?
+            .checked_add(usize::from(bytes[i] - b'0'))?;
+        i += 1;
+    }
+    (i > first).then_some(val)
 }
 
 // Sample input: "rows":[2,17,140]; a missing, empty or malformed array is an empty vector.
@@ -147,16 +168,17 @@ pub fn field_str_array(line: &str, key: &str) -> Vec<String> {
         match bytes[i] {
             b']' => return out,
             b'"' => {
-                let close = match closing_quote(bytes, i) {
-                    Some(c) => c,
-                    // An unterminated element ends the array: whatever was already read stands.
-                    None => return out,
-                };
-                // field_str already decodes one quoted value with its escapes, so an element is read through it.
-                if let Some(v) = field_str(&format!("\"x\":{}", &body[i..=close]), "x") {
-                    out.push(v);
+                let open = i;
+                match crate::jsonstring::parse_string(bytes, &mut i) {
+                    Ok(v) => out.push(v),
+                    Err(_) => {
+                        // Skip malformed element to its closing quote; an unterminated element ends the array.
+                        match closing_quote(bytes, open) {
+                            Some(close) => i = close + 1,
+                            None => return out,
+                        }
+                    }
                 }
-                i = close + 1;
             }
             _ => i += 1,
         }
