@@ -100,8 +100,17 @@ fn scoring_a_walk_reuses_one_candidate_buffer() {
     }
     assert_eq!(
         fuzzy.ascii.len(),
+        0,
+        "ASCII query and ASCII candidates score directly without filling the scratch buffer"
+    );
+    let mut wide_q = Fuzzy::new("café");
+    for candidate in ["docs/bench-notes.txt", "docs/bench.txt"] {
+        let _ = wide_q.score(candidate);
+    }
+    assert_eq!(
+        wide_q.ascii.len(),
         "docs/bench.txt".len(),
-        "the last ASCII score replaced the buffer, never appended"
+        "when the fallback buffer is used, the last ASCII score replaces it rather than appending"
     );
 }
 

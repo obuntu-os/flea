@@ -69,6 +69,24 @@ impl Matcher {
         if name.len() + budget < self.needle.len() {
             return Fit::No;
         }
+        if budget == 0
+            && let Some(needle) = &self.ascii
+        {
+            let bytes = name.as_bytes();
+            let mut pos = 0;
+            for &b in needle {
+                let found = if b.is_ascii_alphabetic() {
+                    memchr::memchr2(b, b.to_ascii_uppercase(), &bytes[pos..])
+                } else {
+                    memchr::memchr(b, &bytes[pos..])
+                };
+                let Some(delta) = found else {
+                    return Fit::No;
+                };
+                pos += delta + 1;
+            }
+            return Fit::Subsequence;
+        }
         let (trail, of) = (&self.slots.trail, &self.slots.of);
         let (mut have, mut next) = ([0u16; SLOTS + 1], 0);
         for b in name.bytes().map(|b| b.to_ascii_lowercase()) {

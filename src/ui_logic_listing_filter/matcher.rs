@@ -1,7 +1,7 @@
 //! Filter040's matcher: a substring, a * and ? pattern, and close matches asked for only when nothing matched exactly.
 use super::narrow::runs_of;
 use super::{pass, Name};
-use glob::glob_prefix;
+use glob::{glob_prefix, glob_prefix_ascii};
 pub use screen::Fit;
 
 mod align;
@@ -71,6 +71,8 @@ pub struct Matcher {
     wildcard: bool,
     // A pattern behind an implied leading star, so membership is one test from the name's start.
     starred: Vec<char>,
+    // ASCII byte form of the starred wildcard pattern (`&pat[1..]` is the unstarred pattern).
+    starred_ascii: Option<Vec<u8>>,
     budget: u8,
     // A query of up to 64 ASCII letters, whose typo edits the bound alone counts exactly.
     letters: bool,
@@ -120,6 +122,8 @@ impl Matcher {
         } else {
             Vec::new()
         };
+        let starred_ascii = (wildcard && query.is_ascii())
+            .then(|| std::iter::once(b'*').chain(needle.iter().map(|&c| c as u8)).collect());
         let (pieces, bound) = (typo::pieces(&needle, budget), bound::Bound::new(&needle));
         let slots = screen::Slots::new(
             ascii.as_deref(),
@@ -136,6 +140,7 @@ impl Matcher {
             slots,
             wildcard,
             starred,
+            starred_ascii,
             budget,
             letters,
             pieces,
@@ -187,32 +192,50 @@ impl Matcher {
     }
 
     /// Whether the name holds an exact match, all a narrow needs; a pattern is tested once, never from every start.
+    #[inline]
     pub fn holds(&mut self, name: &str) -> bool {
         let name = Name::of(name);
-        if let (Some(needle), true) = (&self.ascii, name.is_ascii()) {
+        if let Some(needle) = &self.ascii && name.is_ascii() {
             return find_ascii(&name.as_bytes(), needle).is_some();
+        }
+        self.holds_other(name)
+    }
+
+    #[inline(never)]
+    fn holds_other(&mut self, name: Name<'_>) -> bool {
+        if let Some(pattern) = &self.starred_ascii && name.is_ascii() {
+            return glob_prefix_ascii(&name.as_bytes(), pattern).is_some();
         }
         self.lower(name);
         pass();
         if self.wildcard {
             glob_prefix(&self.lowered, &self.starred).is_some()
         } else {
-            self.lowered
-                .windows(self.needle.len())
-                .any(|part| part == self.needle.as_slice())
+            self.lowered.windows(self.needle.len()).any(|part| part == self.needle.as_slice())
         }
     }
 
     /// The run an exact match washes: the first case-folded occurrence, or the first stretch a pattern matches.
     pub fn exact(&mut self, name: &str) -> Option<Run> {
         let name = Name::of(name);
-        if let (Some(needle), true) = (&self.ascii, name.is_ascii()) {
-            // src/backend/filter.rs matches an ASCII pair byte for byte, so this does too.
-            let found = find_ascii(&name.as_bytes(), needle);
-            return found.map(|start| Run {
-                start,
-                len: needle.len(),
+        if let Some(needle) = &self.ascii {
+            if name.is_ascii() {
+                // src/backend/filter.rs matches an ASCII pair byte for byte, so this does too.
+                let found = find_ascii(&name.as_bytes(), needle);
+                return found.map(|start| Run {
+                    start,
+                    len: needle.len(),
+                });
+            }
+        } else if let Some(starred) = &self.starred_ascii
+            && name.is_ascii()
+        {
+            let pattern = &starred[1..];
+            let bytes = name.as_bytes();
+            let found = (0..=bytes.len()).find_map(|start| {
+                glob_prefix_ascii(&bytes[start..], pattern).map(|len| (start, len))
             });
+            return found.map(|(start, len)| Run { start, len });
         }
         self.lower(name);
         pass();

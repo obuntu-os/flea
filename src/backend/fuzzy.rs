@@ -40,9 +40,89 @@ pub(crate) enum Packed {
 }
 
 // One ASCII byte folded and packed; lowered ASCII never sets bit 7, so the upper flag rides it.
+#[inline]
 fn pack_byte(byte: u8) -> u8 {
-    let folded = fold(byte as char);
-    (folded.lower as u8) | (u8::from(folded.upper) << 7)
+    byte.to_ascii_lowercase() | (u8::from(byte.is_ascii_uppercase()) << 7)
+}
+
+#[inline]
+fn find_byte_ci(hay: &[u8], lower: u8) -> Option<usize> {
+    if lower.is_ascii_alphabetic() {
+        memchr::memchr2(lower, lower.to_ascii_uppercase(), hay)
+    } else {
+        memchr::memchr(lower, hay)
+    }
+}
+
+#[inline]
+fn is_sep_byte(b: u8) -> bool {
+    matches!(b, b'/' | b'-' | b'_' | b'.' | b' ')
+}
+
+#[inline]
+fn starts_a_word_ascii(bytes: &[u8], at: usize) -> bool {
+    if at == 0 {
+        return true;
+    }
+    let before = bytes[at - 1];
+    is_sep_byte(before) || (bytes[at].is_ascii_uppercase() && !before.is_ascii_uppercase())
+}
+
+fn score_ascii(needle: &[u8], bytes: &[u8]) -> Option<i32> {
+    let mut pos = 0;
+    for &n in needle {
+        let delta = find_byte_ci(&bytes[pos..], n)?;
+        pos += delta + 1;
+    }
+    let base = memchr::memrchr(b'/', bytes).map_or(0, |at| at + 1);
+    let first = needle[0];
+    let mut best: Option<i32> = None;
+    let mut starts = 0;
+    let mut scan = 0;
+    while scan < bytes.len() {
+        let Some(delta) = find_byte_ci(&bytes[scan..], first) else {
+            break;
+        };
+        let i = scan + delta;
+        scan = i + 1;
+        let mut total = 0;
+        let mut at = i;
+        let mut previous: Option<usize> = None;
+        let mut ok = true;
+        for (k, &n) in needle.iter().enumerate() {
+            if k > 0 {
+                at += 1;
+                let Some(step) = find_byte_ci(bytes.get(at..).unwrap_or(&[]), n) else {
+                    ok = false;
+                    break;
+                };
+                at += step;
+            }
+            if let Some(p) = previous {
+                if at == p + 1 {
+                    total += BONUS_CONSECUTIVE;
+                } else {
+                    total -= PENALTY_GAP * ((at - p - 1) as i32);
+                }
+            }
+            if starts_a_word_ascii(bytes, at) {
+                total += BONUS_BOUNDARY;
+            }
+            if at >= base {
+                total += BONUS_BASENAME;
+            }
+            previous = Some(at);
+        }
+        if !ok {
+            return best;
+        }
+        best = Some(best.map_or(total, |b| b.max(total)));
+        starts += 1;
+        if starts == MAX_STARTS {
+            break;
+        }
+    }
+    best
 }
 
 // A wide word holds the lowered char above the upper flag.
@@ -121,14 +201,20 @@ impl<'a> Hay<'a> {
 // The folded query plus one reusable candidate buffer, so a subtree walk allocates twice rather than once per entry.
 pub struct Fuzzy {
     needle: Vec<char>,
+    ascii_needle: Option<Vec<u8>>,
     ascii: Vec<u8>,
     wide: Vec<u32>,
 }
 
 impl Fuzzy {
     pub fn new(query: &str) -> Fuzzy {
+        let needle: Vec<char> = query.to_lowercase().chars().collect();
+        let ascii_needle = query
+            .is_ascii()
+            .then(|| needle.iter().map(|&c| c as u8).collect());
         Fuzzy {
-            needle: query.to_lowercase().chars().collect(),
+            needle,
+            ascii_needle,
             ascii: Vec::new(),
             wide: Vec::new(),
         }
@@ -141,6 +227,9 @@ impl Fuzzy {
             return Some(0);
         }
         if candidate.is_ascii() {
+            if let Some(needle) = &self.ascii_needle {
+                return score_ascii(needle, candidate.as_bytes());
+            }
             self.ascii.clear();
             self.ascii.extend(candidate.bytes().map(pack_byte));
             self.score_pre_folded(Hay::Ascii(&self.ascii))

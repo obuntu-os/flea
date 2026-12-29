@@ -24,6 +24,54 @@ pub(super) fn glob_prefix(hay: &[char], pattern: &[char]) -> Option<usize> {
     }
 }
 
+#[inline]
+fn find_byte_ci(hay: &[u8], lower: u8) -> Option<usize> {
+    if lower.is_ascii_alphabetic() {
+        memchr::memchr2(lower, lower.to_ascii_uppercase(), hay)
+    } else {
+        memchr::memchr(lower, hay)
+    }
+}
+
+// ASCII byte-slice equivalent of `glob_prefix`: case-blind literals, SIMD skip after `*`, zero UTF-8 decoding.
+pub(super) fn glob_prefix_ascii(hay: &[u8], pattern: &[u8]) -> Option<usize> {
+    let (mut h, mut p, mut star) = (0, 0, None::<(usize, usize)>);
+    loop {
+        super::super::steps(1);
+        if p == pattern.len() {
+            return Some(h);
+        }
+        let token = pattern[p];
+        if token == b'*' {
+            star = Some((p, h));
+            p += 1;
+            continue;
+        }
+        if token != b'?'
+            && let Some((at, from)) = star
+            && p == at + 1
+            && h == from
+        {
+            let delta = find_byte_ci(&hay[h..], token)?;
+            h += delta;
+            star = Some((at, h));
+            h += 1;
+            p += 1;
+            continue;
+        }
+        if h < hay.len() && (token == b'?' || hay[h].to_ascii_lowercase() == token) {
+            h += 1;
+            p += 1;
+        } else if let Some((at, from)) = star.filter(|(_, from)| *from < hay.len()) {
+            star = Some((at, from + 1));
+            p = at + 1;
+            h = from + 1;
+        } else {
+            return None;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::glob_prefix;
@@ -107,5 +155,16 @@ mod tests {
             disagreements, 0,
             "first disagreement (pattern, name, actual, expected): {first:?}"
         );
+        for pattern in &patterns {
+            let pat_bytes: Vec<u8> = pattern.iter().map(|&c| c as u8).collect();
+            for name in &names {
+                let hay_bytes: Vec<u8> = name.iter().map(|&c| c as u8).collect();
+                assert_eq!(
+                    super::glob_prefix_ascii(&hay_bytes, &pat_bytes),
+                    glob_prefix(name, pattern),
+                    "ascii glob mismatch: {pattern:?} against {name:?}"
+                );
+            }
+        }
     }
 }
