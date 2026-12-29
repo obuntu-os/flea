@@ -161,3 +161,81 @@ fn partial_user_table_keeps_system_types_and_respects_weight_and_precedence() {
     assert_eq!(db.lookup("same.tie"), Some("text/x-user-tie"));
     assert_eq!(db.lookup("win.heavy"), Some("text/x-sys-heavy"));
 }
+
+#[test]
+fn fast_reject_masks_preserve_long_and_non_ascii_globs_and_unicode_folding() {
+    let long_name = format!("{}.txt", "a".repeat(70));
+    let long_cs = format!(".{}", "Z".repeat(70));
+    let table = format!(
+        "50:text/x-long-whole:{long_name}\n\
+         50:text/x-utf8-whole:café.txt\n\
+         50:text/x-ascii-k:k.txt\n\
+         50:text/x-ascii-s:s.txt\n\
+         50:text/x-long-cs:*{long_cs}:cs\n\
+         50:text/x-utf8-cs:*.Ü:cs\n\
+         50:text/plain:*.txt\n"
+    );
+    let db = Db::from_str(&table);
+    assert_eq!(db.lookup(&long_name), Some("text/x-long-whole"));
+    assert_eq!(
+        db.lookup(&long_name.to_ascii_uppercase()),
+        Some("text/x-long-whole")
+    );
+    assert_eq!(db.lookup("CAFÉ.TXT"), Some("text/x-utf8-whole"));
+    // Kelvin sign U+212A lowercases to ASCII 'k'; non-ASCII names must never skip whole-name lookup.
+    let ascii_only = Db::from_str("50:text/x-ascii-k:k.txt\n50:text/plain:*.txt\n");
+    assert_eq!(ascii_only.lookup("\u{212A}.txt"), Some("text/x-ascii-k"));
+    assert_eq!(ascii_only.lookup("other.txt"), Some("text/plain"));
+    // Long and non-ASCII cs suffixes must bypass the 64-byte ASCII mask.
+    let long_cs_file = format!("doc{long_cs}");
+    let long_cs_lower = format!("doc{}", long_cs.to_ascii_lowercase());
+    assert_eq!(db.lookup(&long_cs_file), Some("text/x-long-cs"));
+    assert_eq!(db.lookup(&long_cs_lower), None);
+    assert_eq!(db.lookup("doc.Ü"), Some("text/x-utf8-cs"));
+    assert_eq!(db.lookup("doc.ü"), None);
+}
+
+#[test]
+fn packed_lookup_matches_direct_with_lower_across_edge_names() {
+    let table = "\
+50:text/x-csrc:*.c:cs\n\
+50:text/x-c++src:*.C:cs\n\
+50:application/x-compressed-tar:*.tar.gz\n\
+50:application/gzip:*.gz\n\
+50:text/x-cmake:CMakeLists.txt\n\
+50:text/plain:*.txt\n\
+50:text/x-dotfile:.hidden.cfg\n\
+50:text/x-cfg:*.cfg\n\
+50:application/octet-stream:*.dxf\n";
+    let db = Db::from_str(table);
+    let cases = [
+        "main.c",
+        "main.C",
+        "MAIN.C",
+        "archive.tar.gz",
+        "archive.TAR.GZ",
+        "CMakeLists.txt",
+        "cmakelists.txt",
+        "dir.v1/CMakeLists.txt",
+        "dir.v1/other.txt",
+        ".hidden.cfg",
+        ".HIDDEN.CFG",
+        ".other.cfg",
+        ".txt",
+        "plain",
+        "plan.dxf",
+        "PLAN.DXF",
+        "photo.cr2",
+        "café.tar.gz",
+        "dir/sub/a.b.c",
+        "a.unknown",
+    ];
+    for name in cases {
+        let shown = flea::bytename::display(last_component(name));
+        let reference = with_lower(&shown, |lower| {
+            db.by_whole_name(&shown, lower)
+                .or_else(|| db.by_extension(&shown, lower))
+        });
+        assert_eq!(db.lookup(name), reference, "Db::lookup mismatch on {name}");
+    }
+}
