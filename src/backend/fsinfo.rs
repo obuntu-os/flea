@@ -125,16 +125,8 @@ fn statfs_raw(path: &Path) -> Option<StatFs> {
 }
 
 #[cfg(windows)]
-fn win_disk_space(path: &Path) -> Option<(u64, u64)> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    let (mut avail, mut total) = (0u64, 0u64);
-    let ok = unsafe {
-        GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, std::ptr::null_mut())
-    };
-    (ok != 0 && total > 0).then_some((avail, total))
-}
+#[path = "../platform/windows/fsinfo.rs"]
+mod win_fsinfo;
 
 // Sample input: a temp dir answers (Some, Some(local magic)); a missing path answers (None, None).
 pub fn read_with_magic(path: &Path) -> (Option<Info>, Option<i64>) {
@@ -152,18 +144,8 @@ pub fn read_with_magic(path: &Path) -> (Option<Info>, Option<i64>) {
     }
     #[cfg(windows)]
     {
-        let Some((avail, total)) = win_disk_space(path) else {
-            return (None, None);
-        };
-        let name = crate::native::platform::Os::filesystem(path);
-        (
-            Some(Info {
-                name,
-                free: avail,
-                blocks: total,
-            }),
-            None,
-        )
+        let info = win_fsinfo::read_info(path).map(|(name, free, blocks)| Info { name, free, blocks });
+        (info, None)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -182,7 +164,7 @@ pub fn read_usage_blocks(path: &Path) -> Option<(u64, u64)> {
     }
     #[cfg(windows)]
     {
-        win_disk_space(path)
+        win_fsinfo::disk_space(path)
     }
     #[cfg(not(any(unix, windows)))]
     {
