@@ -53,5 +53,7 @@ bench-seam = []
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
-gpui_devtools = { workspace = true, features = ["test-support"] }
 gpui_platform = { workspace = true, features = ["test-support"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+gpui_devtools = { workspace = true, features = ["test-support"] }
