@@ -7,6 +7,7 @@ use flea::jsondoc::Json;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct RenderSettings {
+    pub layout: crate::explorer::LayoutPreset,
     pub columns: Switched,
     pub widths: StoredWidths,
     pub folder_size: flea::ui_logic_settings_pages::FolderSize,
@@ -22,6 +23,7 @@ impl RenderSettings {
         let word = |key| data.get(key).and_then(Json::as_str);
         let preview = data.get("preview").unwrap_or(&Json::Null);
         Self {
+            layout: crate::explorer::LayoutPreset::from_settings(data),
             columns: Switched::from_settings(data),
             widths: StoredWidths::from_settings(data),
             folder_size: flea::ui_logic_settings_pages::FolderSize::from_settings(data),

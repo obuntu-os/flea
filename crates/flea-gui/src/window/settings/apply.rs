@@ -98,11 +98,8 @@ impl Shell {
                 return;
             }
         }
-        let view = patch.get("view").and_then(Json::as_str).map(str::to_owned);
         self.apply_settings(data, window, cx);
-        if let Some(view) = view {
-            self.set_view(view_kind(&view), window, cx);
-        }
+        self.apply_view_or_layout(&patch, window, cx);
     }
 
     pub(crate) fn receive_settings(
@@ -131,6 +128,7 @@ impl Shell {
                 self.apply_motion(reading.animations, cx);
                 self.apply_corner(reading.corner, window, cx);
             }
+            store::Update::OsmundLayout(preset) => self.apply_osmund_layout(preset, window, cx),
             store::Update::Failed { through, keep } => {
                 self.finish_network_favourite(through, Err(""), cx);
                 if self

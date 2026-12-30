@@ -227,7 +227,7 @@ impl Shell {
             self.reflow_held_tabs(window, font_changed, cx);
             return;
         }
-        let visible = count > 1;
+        let visible = count > 1 || self.launch.settings.render().layout.is_explorer();
         self.strip.bar.settle(visible.then_some(count));
         if !visible {
             self.strip.snapshot = None;

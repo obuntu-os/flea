@@ -68,6 +68,7 @@ impl Render for Shell {
         self.size_trash(window, cx);
         self.trash_frame(window, cx);
         self.sync_chrome(window, cx);
+        self.sync_explorer_bar(cx);
         let theme = cx.try_global::<Theme>().copied().unwrap_or_default();
         let palette = Palette::inherited(&window.text_style(), theme);
         let viewport = self.seam.viewport();

@@ -43,6 +43,7 @@ impl Store for SessionStore {
 
 pub enum Update {
     Compositor(crate::compositor::Reading),
+    OsmundLayout(crate::explorer::LayoutPreset),
     // One footer sentence about the state file itself, by catalog key.
     Notice(&'static str),
     Loaded {
@@ -276,7 +277,7 @@ impl Worker {
                     let _ = send.send_blocking(Update::Notice("settings.error.save_session"));
                 }
                 before_watch();
-                let dirs = crate::dirwake::DirWatch::file(&path).into_iter().collect();
+                let (mut osmund, dirs) = crate::explorer::OsmundWatcher::start(&path, &send);
                 let wake = crate::dirwake::start("settings", dirs, poll, move || {
                     requests.send(Request::Reread).is_ok()
                 })
@@ -328,6 +329,7 @@ impl Worker {
                         }
                         Request::Closed => break,
                         Request::Reread => {
+                            osmund.poll_into(&send);
                             let first = std::mem::take(&mut at_start);
                             let result = match read_document(&path) {
                                 Ok(None) if established => Err(ReadFailure::Missing),

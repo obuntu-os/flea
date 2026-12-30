@@ -28,6 +28,7 @@ impl Shell {
                 .is_some_and(|snapshot| snapshot.side == self.focus_side)
         } else {
             self.strip.tabs[self.focus_side].count() > 1
+                || self.launch.settings.render().layout.is_explorer()
         }
     }
 

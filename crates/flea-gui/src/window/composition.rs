@@ -35,6 +35,7 @@ impl Rect {
 pub struct Geometry {
     pub chrome: Rect,
     pub tabs: Rect,
+    pub command_bar: Rect,
     pub rail: Rect,
     pub rail_overlay: bool,
     pub panes: [Rect; 2],
@@ -74,7 +75,8 @@ impl Geometry {
     ) -> Self {
         let width = width.max(0.);
         let height = height.max(0.);
-        let top = if tabs { 2. * bar } else { bar };
+        let (top, chrome, tabs_rect, command_bar) =
+            crate::explorer::top_rects(width, bar, tabs, settings.render().layout.is_explorer());
         let bottom = (height - bar).max(top);
         let mode = settings.rail_mode(width, view, min);
         let rail = if mode == crate::rail::Mode::Docked {
@@ -97,8 +99,9 @@ impl Geometry {
             room
         };
         Self {
-            chrome: Rect::at(0., 0., width, bar),
-            tabs: Rect::at(0., bar, width, top - bar),
+            chrome,
+            tabs: tabs_rect,
+            command_bar,
             rail: Rect::at(
                 0.,
                 top,
@@ -153,6 +156,7 @@ impl Geometry {
 #[derive(Default)]
 pub struct Slots {
     pub chrome: Option<AnyView>,
+    pub command_bar: Option<AnyView>,
     pub rail: Option<AnyView>,
     pub tabs: Option<AnyView>,
     pub headers: [Option<AnyView>; 2],
@@ -270,6 +274,7 @@ pub(crate) fn render(
                 .child(cache(view)),
         );
     }
+    root = crate::explorer::mount_command_bar(root, geometry, slots, keep_the_keys);
     if let Some(view) = slots.rail.as_ref().filter(|_| !geometry.rail_overlay) {
         root = root.child(rail::place(
             geometry,

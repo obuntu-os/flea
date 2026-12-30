@@ -227,3 +227,119 @@ fn headless_scene_snapshot_captures_painted_bounds() {
         assert_eq!(bounds.size, size(px(320.), px(48.)));
     }
 }
+
+#[test]
+fn headless_explorer_layout_geometry_matches_windows_11_rows() {
+    let explorer = Settings::from_json(flea::uistate::from_file(r#"{"layout":"explorer"}"#));
+    let g = Geometry::measure(1280., 800., &explorer, View::List, false);
+    let bar = g.header_height();
+    assert!(bar > 0.);
+    // Row 1: Tab strip at y=0 (always visible in Explorer layout).
+    assert_eq!((g.tabs.y, g.tabs.height), (0., bar));
+    // Row 2: Nav + Address + Search chrome at y=bar.
+    assert_eq!((g.chrome.y, g.chrome.height), (bar, bar));
+    // Row 3: Explorer Command Bar at y=2*bar.
+    assert_eq!((g.command_bar.y, g.command_bar.height), (2. * bar, bar));
+    // Body starts cleanly at 3*bar and meets status bar.
+    assert_eq!(g.panes[0].y, 3. * bar);
+    assert!((g.panes[0].y + g.panes[0].height - g.status.y).abs() < 1.0);
+
+    // Default Flea layout keeps zero command_bar height and chrome at y=0.
+    let flea_default = Settings::from_json(flea::uistate::from_file(r#"{"layout":"flea"}"#));
+    let fg = Geometry::measure(1280., 800., &flea_default, View::List, false);
+    assert_eq!(fg.chrome.y, 0.);
+    assert_eq!(fg.command_bar.height, 0.);
+}
+
+#[test]
+fn headless_shell_switches_between_flea_and_explorer_live() {
+    let dir = temp_dir("layout-switch");
+    let _ = std::fs::write(dir.join("readme.txt"), b"osmund");
+    let text_system = gpui_platform::current_platform(true).text_system();
+    let mut cx = TestAppContext::builder()
+        .with_text_system(text_system)
+        .build();
+    cx.update(|app| {
+        app.set_global(Theme::default());
+    });
+
+    let launch = default_launch(&dir);
+    let locale = default_locale();
+    let (_tx, rx) = async_channel::bounded(8);
+
+    let handle = cx.open_window(size(px(1280.), px(800.)), |window, cx| {
+        Shell::new(launch, locale, rx, window, cx)
+    });
+
+    // Starts in Flea default: command_bar slot must be None.
+    cx.update_window(handle.into(), |_, window, app| {
+        window.draw(app);
+    })
+    .expect("initial Flea draw");
+    let has_bar = cx
+        .update(|app| handle.read_with(app, |shell, _| shell.slots.command_bar.is_some()))
+        .expect("read command_bar");
+    assert!(!has_bar, "Flea layout must not mount Explorer command bar");
+
+    // Flip live to Explorer: command_bar slot must mount and render cleanly.
+    cx.update(|app| {
+        handle
+            .update(app, |shell, _, _| {
+                shell.launch.settings =
+                    Settings::from_json(flea::uistate::from_file(r#"{"layout":"explorer"}"#));
+            })
+            .expect("switch to Explorer");
+    });
+    cx.update_window(handle.into(), |_, window, app| {
+        window.draw(app);
+    })
+    .expect("Explorer draw");
+    let has_bar = cx
+        .update(|app| handle.read_with(app, |shell, _| shell.slots.command_bar.is_some()))
+        .expect("read command_bar in Explorer");
+    assert!(has_bar, "Explorer layout must mount CommandBar");
+
+    // Flip back to Flea: command_bar slot must unmount cleanly (zero lingering cost).
+    cx.update(|app| {
+        handle
+            .update(app, |shell, _, _| {
+                shell.launch.settings =
+                    Settings::from_json(flea::uistate::from_file(r#"{"layout":"flea"}"#));
+            })
+            .expect("switch back to Flea");
+    });
+    cx.update_window(handle.into(), |_, window, app| {
+        window.draw(app);
+    })
+    .expect("Flea redraw");
+    let has_bar = cx
+        .update(|app| handle.read_with(app, |shell, _| shell.slots.command_bar.is_some()))
+        .expect("read command_bar after switch back");
+    assert!(!has_bar, "Returning to Flea must unmount CommandBar");
+
+    cx.run_until_parked();
+    drop(cx);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn headless_osmund_layout_json_parsing() {
+    use flea_gui::explorer::{parse_layout_json, LayoutPreset};
+    assert_eq!(
+        parse_layout_json(r#"{"preset":"windows-11","flea_layout":"explorer"}"#),
+        Some(LayoutPreset::Explorer)
+    );
+    assert_eq!(
+        parse_layout_json(r#"{"preset":"osmund","flea_layout":"flea"}"#),
+        Some(LayoutPreset::Flea)
+    );
+    assert_eq!(
+        parse_layout_json(r#"{"flea_layout":"commander"}"#),
+        Some(LayoutPreset::Commander)
+    );
+    assert_eq!(
+        parse_layout_json(r#"{"layout":"windows-11"}"#),
+        Some(LayoutPreset::Explorer)
+    );
+    assert_eq!(parse_layout_json(r#"{"flea_layout":"unknown"}"#), None);
+}

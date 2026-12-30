@@ -21,6 +21,18 @@ pub fn view_rows(state: &State<'_>) -> Vec<Row> {
     let emblem_max = stored_max_count(data).to_string();
     let mut out = vec![
         Row::group("dialogs.output.layout"),
+        choice(
+            "layout",
+            "settings.row.layout_preset",
+            "columns",
+            &["flea", "explorer", "commander"],
+            &[
+                "settings.choice.layout_flea",
+                "settings.choice.layout_explorer",
+                "settings.choice.layout_commander",
+            ],
+            word(data, &["layout"], "flea"),
+        ),
         combined::row(
             data,
             "rememberPerFolder",
