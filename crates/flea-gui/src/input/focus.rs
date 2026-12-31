@@ -9,6 +9,8 @@ pub struct Stop {
 #[derive(Default)]
 pub struct Focus {
     pub blocked: bool,
+    /// A finger was the last pointer here, so rows stand at its size.
+    pub(crate) touch_rows: bool,
     stops: Vec<Stop>,
 }
 impl Focus {

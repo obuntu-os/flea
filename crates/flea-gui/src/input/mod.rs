@@ -17,6 +17,7 @@ pub mod scroll;
 pub mod selection;
 // The oracle tests keep their input::slow path while the rename owner supplies the shared policy.
 pub use crate::window::rename::slow::policy as slow;
+pub(crate) mod touch;
 pub(crate) mod views;
 mod wheel;
 pub use band::{update_band, EDGE_RATE};
@@ -105,6 +106,8 @@ pub struct PaneInput {
     pub frame: Option<Frame>,
     pub drawn: Option<element::Painted>,
     pub band: Option<Band>,
+    /// The last row a held finger picked, while it is still down.
+    pub(crate) held: Option<usize>,
     pub grab: Option<scroll::Grab>,
     pub(crate) press: Option<pointer::Press>,
     pub(crate) tap: Option<pointer::Tap>,
@@ -317,6 +320,12 @@ impl PaneInput {
     pub fn keyboard(&mut self) {
         self.pointer_origin = false;
         self.hovered = None;
+    }
+    /// A finger leaves nothing under a pointer.
+    pub(crate) fn unhover(&mut self) {
+        self.hovered = None;
+        self.surface_pointer = None;
+        self.pointer_origin = false;
     }
     pub fn moved(&mut self, now: std::time::Instant) {
         self.moved_at = Some(now);

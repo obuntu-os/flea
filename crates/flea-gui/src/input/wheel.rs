@@ -169,6 +169,13 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let blocked = self.pointer_input_blocked(event.position, cx);
+        if let Some(travel) = super::touch::pan(event) {
+            if !blocked {
+                self.touch_pan(side, travel, window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
         let reduced = cx.reduce_motion();
         let now = cx.background_executor().now();
         let stamp = window.scroll_event_timestamp_ms();

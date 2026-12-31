@@ -159,6 +159,18 @@ impl Scrolling {
         let Some(mut axis) = self.axis() else {
             return false;
         };
+        if let Some(travel) = crate::input::touch::pan(event) {
+            let before = axis.at;
+            self.input.kinetic.press(&mut axis);
+            self.input.glide = None;
+            axis.at = (axis.at + f64::from(travel)).clamp(axis.limits.min, axis.limits.max);
+            self.apply(axis);
+            if axis.at != before {
+                self.input.moved(now);
+            }
+            self.update_motion_at(now);
+            return true;
+        }
         // Columns touchpad pixels pass through ungained, as v0.3.12's FastScrollHandler moves them.
         let Some(wheel) = ungained(event, in_stroke, axis.size) else {
             self.input.kinetic.press(&mut axis);

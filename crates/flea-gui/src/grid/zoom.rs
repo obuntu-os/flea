@@ -100,6 +100,11 @@ impl crate::state::Shell {
             cx.notify();
             return;
         }
+        if let Some(travel) = crate::input::touch::pan(event) {
+            self.touched(cx);
+            self.grid_scroll_at(travel, None, cx);
+            return;
+        }
         if matches!(event.delta, gpui::ScrollDelta::Pixels(_)) {
             let clock = (
                 cx.background_executor().now(),

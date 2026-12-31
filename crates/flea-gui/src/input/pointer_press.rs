@@ -149,7 +149,10 @@ impl Shell {
                 basis: None,
             });
         }
-        self.select_on_press(side, outline, event);
+        // A tap on picked rows toggles on release; selecting on press would drop the others first.
+        if !(window.last_input_was_touch() && self.touch_picking(side)) {
+            self.select_on_press(side, outline, event);
+        }
         // A row press bubbles on to the pane's on_drag, which lifts the row once the press travels.
         let row_press = event.button == MouseButton::Left
             && self.panes[side]

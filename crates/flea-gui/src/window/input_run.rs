@@ -216,6 +216,12 @@ impl Shell {
         let action = event.action;
         if action == "escape"
             && self.keyboard.context == flea::keys::Context::Listing
+            && self.leave_touch_picking(self.focus_side, cx)
+        {
+            return KeyRun::Ran;
+        }
+        if action == "escape"
+            && self.keyboard.context == flea::keys::Context::Listing
             && self.escape_pending_input()
         {
             return KeyRun::Ran;

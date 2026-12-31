@@ -75,8 +75,13 @@ impl ListState {
     /// Theme.fileRowHeight, the density row every Columns track draws; a contents search changes only the active pitch.
     pub fn columns_row(&self) -> f32 {
         let padding = (6. * f32::from(self.typeface.base) / 12.).round();
-        Metrics::for_typeface(&self.typeface).row
-            + 2. * ((padding * self.density.ratio()).round() - (padding * 0.5).round())
+        let row = Metrics::for_typeface(&self.typeface).row
+            + 2. * ((padding * self.density.ratio()).round() - (padding * 0.5).round());
+        if self.view.touch {
+            row.max(crate::input::touch::ROW)
+        } else {
+            row
+        }
     }
 
     pub fn file_metrics(&self) -> Metrics {
