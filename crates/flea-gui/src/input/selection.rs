@@ -8,6 +8,8 @@ pub struct Selection {
     user_edit: u64,
     /// Set by a click on blank ground; the next plain move selects its row (FINDER-BEHAVIOR, v0.3.12).
     ground: bool,
+    /// Begun by a held finger: taps toggle until the rows are cleared or a mouse selects.
+    picking: bool,
     anchor: usize,
     shift: Option<(usize, usize, Vec<usize>)>,
 }
@@ -23,9 +25,26 @@ impl Selection {
 
     pub fn sync(&mut self, rows: &[usize]) {
         if self.snapshot.as_deref().unwrap_or(&[]) != rows {
+            // A relist that finds the picked rows again leaves them picked.
+            let picking = self.picking && !rows.is_empty();
             self.reset();
+            self.picking = picking;
             self.changed(rows);
         }
+    }
+    pub(crate) fn picking(&self) -> bool {
+        self.picking
+    }
+    /// A held finger's row joins the picked ones, or starts them afresh.
+    pub(crate) fn pick(&mut self, rows: &mut Vec<usize>, row: usize) {
+        if !self.picking {
+            self.clear(rows);
+        }
+        if rows.binary_search(&row).is_err() {
+            self.toggle(rows, row);
+        }
+        self.shift = None;
+        self.picking = true;
     }
     pub fn changed(&mut self, rows: &[usize]) {
         self.ground &= rows.is_empty();
@@ -66,6 +85,7 @@ impl Selection {
         rows.clear();
         rows.push(row);
         self.lone = true;
+        self.picking = false;
         self.anchor = row;
         self.shift = None;
         self.changed(rows);
@@ -78,6 +98,7 @@ impl Selection {
             }
             Err(at) => rows.insert(at, row),
         }
+        self.picking &= !rows.is_empty();
         self.lone = false;
         self.anchor = row;
         self.shift = None;

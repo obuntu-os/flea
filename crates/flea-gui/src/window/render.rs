@@ -128,6 +128,7 @@ impl Render for Shell {
         let covered = [0, 1].map(|side| self.cover(side).is_some());
         // Contents blocks take the block height before the frames are built, so scroll, keys and hit-test agree.
         self.sync_contents_rows();
+        self.sync_touch_rows(window);
         let mut lists = self.prepare_lists(
             heights,
             viewport.is_none().then_some(geometry.header_height()),
@@ -303,6 +304,7 @@ impl Render for Shell {
                     .into_any_element(),
             );
         }
+        self.touch_picking_exit(&mut panes, cx);
         self.network_browser(&mut panes, cx);
         let flash = self.flash_panes(&palette, window, cx);
         self.settle_list_sizes(window, cx);

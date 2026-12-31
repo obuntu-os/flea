@@ -172,7 +172,8 @@ impl Shell {
             return;
         };
         let target = join(&view.path, &row.name);
-        if row.dir && (view.slot != Slot::Child || self.launch.settings.single_click_open()) {
+        let single = window.last_input_was_touch() || self.launch.settings.single_click_open();
+        if row.dir && (view.slot != Slot::Child || single) {
             if target != host.path {
                 let _ = self.user_step(side, Step::OpenPlace(target), window, cx);
             }

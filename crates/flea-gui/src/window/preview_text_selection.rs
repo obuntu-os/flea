@@ -83,6 +83,13 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if event.keystroke.key == "back" && !event.keystroke.modifiers.modified() {
+            if !event.is_held {
+                self.system_back(window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         self.column_keys_follow_focus(window, cx);
         let eligible = !self.card_holds_keyboard(cx)
             && !self.menu_opened()

@@ -259,6 +259,15 @@ fn viewport(
                 }
             });
             let wheel = paint.clone();
+            let (held, hit) = (paint.clone(), hitbox.clone());
+            window.on_mouse_event(move |event: &gpui::LongPressEvent, phase, window, cx| {
+                if phase == DispatchPhase::Bubble {
+                    let over = hit.is_hovered(window);
+                    let _ = held.update(cx, |shell, cx| {
+                        shell.touch_hold(side, event, over, window, cx);
+                    });
+                }
+            });
             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                 if !grid && phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
                     // Columns takes the wheel once, at its area, for whichever track is under it.

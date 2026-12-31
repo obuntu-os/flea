@@ -79,6 +79,10 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<bool, crate::navigation::Refusal> {
+        // Back leaves a finger's picking before it leaves the folder.
+        if matches!(step, Step::Back) && self.leave_touch_picking(side, cx) {
+            return Ok(false);
+        }
         self.as_user_input(cx, |shell, cx| shell.step(side, step, window, cx))
     }
 

@@ -139,6 +139,10 @@ impl Shell {
         {
             return;
         }
+        let touch = window.last_input_was_touch();
+        if touch {
+            self.touched(cx);
+        }
         let blocked = self.pointer_input_blocked(event.position, cx);
         let outline = self.panes[side]
             .as_ref()
@@ -197,7 +201,12 @@ impl Shell {
             {
                 return;
             }
-            let count = host.input.tap_count(&press);
+            // Each tap of a finger stands alone: a second quick one is another row's, never a double click.
+            let count = if touch {
+                1
+            } else {
+                host.input.tap_count(&press)
+            };
             if count == 0 {
                 return;
             }
@@ -214,7 +223,7 @@ impl Shell {
                 return;
             }
             press.event.click_count = count;
-            let single_click = self.launch.settings.single_click_open();
+            let single_click = touch || self.launch.settings.single_click_open();
             if event.button == MouseButton::Left && single_click && count != 1 {
                 return;
             }
@@ -226,7 +235,11 @@ impl Shell {
             } else {
                 "file"
             };
-            let effect = pointer("listing", kind, &press.event).map(|binding| binding.effect);
+            let effect = if touch && host.input.selection.picking() {
+                Some("toggleSelect")
+            } else {
+                pointer("listing", kind, &press.event).map(|binding| binding.effect)
+            };
             if matches!(effect, None | Some("nothing")) {
                 return;
             }

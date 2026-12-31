@@ -174,6 +174,8 @@ pub struct ListView {
     pub searching: bool,
     /// A contents search draws each row as a block, its row and first matching line, so rows take the block height.
     pub contents: bool,
+    /// Rows stand at least a finger tall.
+    pub touch: bool,
     pub dual: bool,
     pub picker: Option<bool>,
     pub picker_directory: bool,
@@ -207,6 +209,7 @@ impl Default for ListView {
             query: String::new(),
             searching: false,
             contents: false,
+            touch: false,
             dual: false,
             picker: None,
             picker_directory: false,
