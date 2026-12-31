@@ -19,7 +19,6 @@ pub(crate) mod dirwake;
 pub(crate) mod dirwake;
 pub mod driver_notice;
 pub mod dual;
-pub mod explorer;
 pub mod feedback;
 #[cfg(test)]
 mod font_gate;

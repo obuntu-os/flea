@@ -4,7 +4,6 @@ use crate::jsondoc::{self, Json};
 // docs/flea-0.1.4-build-handoff.md section 1's shape and defaults, but density compact (0.3.2), showUnmounted on (0.3.3).
 pub const DEFAULTS: &str = r#"{
   "view": "list",
-  "layout": "flea",
   "pickerView": "list",
   "pickerModifiedTime": false,
   "density": "compact",
@@ -251,7 +250,6 @@ pub const UPDATES: &[(&str, Rule)] = &[
 
 pub const SCHEMA: &[(&str, Rule)] = &[
     ("view", Rule::Word(&["list", "columns", "grid", "dual"])),
-    ("layout", Rule::Word(&["flea", "explorer", "commander"])),
     // The file chooser's own last-used view, separate from the main window's: a grid
     // picker must not flip the browser, and a list browser must not flip the picker.
     ("pickerView", Rule::Word(&["list", "grid"])),
