@@ -15,6 +15,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
+#[path = "bitlocker.rs"]
+mod bitlocker;
+
 const FSCTL_LOCK_VOLUME: u32 = 0x0009_0018;
 const FSCTL_DISMOUNT_VOLUME: u32 = 0x0009_0020;
 const IOCTL_STORAGE_MEDIA_REMOVAL: u32 = 0x002D_4804;
@@ -154,7 +157,10 @@ fn windows_lsblk_json() -> String {
                 fs_buf.len() as u32,
             )
         };
-        if info_ok == 0 && (dtype == DRIVE_REMOVABLE || dtype == DRIVE_CDROM) {
+        let bitlocker_locked = info_ok == 0
+            && std::io::Error::last_os_error().raw_os_error()
+                == Some(bitlocker::FVE_E_LOCKED_VOLUME);
+        if info_ok == 0 && !bitlocker_locked && (dtype == DRIVE_REMOVABLE || dtype == DRIVE_CDROM) {
             continue;
         }
         let wide_str = |buf: &[u16]| -> String {
@@ -166,12 +172,16 @@ fn windows_lsblk_json() -> String {
         } else {
             String::new()
         };
-        let fstype = if info_ok != 0 {
+        let fstype = if bitlocker_locked {
+            "BitLocker".to_owned()
+        } else if info_ok != 0 {
             wide_str(&fs_buf)
         } else {
             String::new()
         };
-        let label = if vol.trim().is_empty() {
+        let label = if bitlocker_locked {
+            format!("BitLocker ({letter}:)")
+        } else if vol.trim().is_empty() {
             fallback
         } else {
             format!("{} ({letter}:)", vol.trim())
@@ -180,16 +190,23 @@ fn windows_lsblk_json() -> String {
         let mut avail = 0u64;
         let mut total = 0u64;
         let mut free = 0u64;
-        let _ = unsafe { GetDiskFreeSpaceExW(root_w.as_ptr(), &mut avail, &mut total, &mut free) };
+        if !bitlocker_locked {
+            let _ =
+                unsafe { GetDiskFreeSpaceExW(root_w.as_ptr(), &mut avail, &mut total, &mut free) };
+        }
 
-        let mount = format!("/{letter}:");
         let dev = format!("{letter}:");
+        let mountpoints_json = if bitlocker_locked {
+            "[]".to_owned()
+        } else {
+            format!(r#"["{}"]"#, flea::json::escape(&format!("/{letter}:")))
+        };
         devices.push(format!(
-            r#"{{"name":"{}","path":"{}","label":"{}","mountpoints":["{}"],"fsroots":["/"],"rm":{},"ro":{},"tran":"{}","size":{},"type":"part","model":"{}","fstype":"{}","fsver":"","parttypename":"","parttype":"","pttype":"","partn":null,"uuid":""}}"#,
+            r#"{{"name":"{}","path":"{}","label":"{}","mountpoints":{},"fsroots":["/"],"rm":{},"ro":{},"tran":"{}","size":{},"type":"part","model":"{}","fstype":"{}","fsver":"","parttypename":"","parttype":"","pttype":"","partn":null,"uuid":""}}"#,
             flea::json::escape(&dev),
             flea::json::escape(&dev),
             flea::json::escape(&label),
-            flea::json::escape(&mount),
+            mountpoints_json,
             rm,
             ro,
             tran,
@@ -226,30 +243,39 @@ pub(super) fn run_fast_or(
             let dev = job
                 .argv
                 .iter()
-                .position(|a| a == "-b")
+                .position(|a| a == "-b" || a == "--block-device")
                 .and_then(|i| job.argv.get(i + 1))
                 .map(String::as_str)
                 .unwrap_or("");
-            if matches!(sub, "unmount" | "power-off") && !dev.is_empty() {
-                match eject_windows_volume(dev) {
-                    Ok(()) => {
-                        let _ = send.send_blocking(Event::Exited(Outcome {
-                            code: 0,
-                            stdout: format!("Ejected {dev}\n"),
-                            stderr: String::new(),
-                        }));
-                    }
-                    Err(err) => {
-                        let _ = send.send_blocking(Event::Exited(Outcome {
-                            code: 1,
-                            stdout: String::new(),
-                            stderr: err,
-                        }));
-                    }
+            let outcome = match sub {
+                "unlock" if !dev.is_empty() => {
+                    let pass = job.stdin.as_ref().map_or(&[][..], |s| s.expose());
+                    bitlocker::unlock(dev, pass)
                 }
-            } else {
-                let _ = send.send_blocking(Event::Exited(Outcome::code(0)));
-            }
+                "lock" if !dev.is_empty() => bitlocker::lock(dev),
+                "mount" if !dev.is_empty() => match bitlocker::drive_letter(dev) {
+                    Some(letter) => Outcome {
+                        code: 0,
+                        stdout: format!("Mounted {dev} at /{letter}:.\n"),
+                        stderr: String::new(),
+                    },
+                    None => Outcome::code(0),
+                },
+                "unmount" | "power-off" if !dev.is_empty() => match eject_windows_volume(dev) {
+                    Ok(()) => Outcome {
+                        code: 0,
+                        stdout: format!("Ejected {dev}\n"),
+                        stderr: String::new(),
+                    },
+                    Err(err) => Outcome {
+                        code: 1,
+                        stdout: String::new(),
+                        stderr: err,
+                    },
+                },
+                _ => Outcome::code(0),
+            };
+            let _ = send.send_blocking(Event::Exited(outcome));
         }
         Some("gio") => {
             let _ = send.send_blocking(Event::Exited(Outcome {

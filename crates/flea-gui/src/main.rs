@@ -132,6 +132,13 @@ fn main() {
         unsafe { std::env::remove_var(flea::prefetch::SHELL_ENV) };
         window::set_prefetch_target(list.clone(), shell_pid);
     }
+    #[cfg(windows)]
+    if std::env::var_os("HOME").is_none_or(|v| v.is_empty())
+        && let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty())
+    {
+        // SAFETY: called at startup before any worker thread is spawned.
+        unsafe { std::env::set_var("HOME", profile) };
+    }
     // Take XDG_ACTIVATION_TOKEN and WAYLAND_SOCKET while still single-threaded so prewarm_gpu()
     // can run after startup threads without racing C getenv or leaking them to child processes.
     gpui_platform::take_startup_environment();
