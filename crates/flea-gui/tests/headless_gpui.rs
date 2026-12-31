@@ -43,7 +43,12 @@ fn default_launch(dir: &std::path::Path) -> Launch {
 fn default_locale() -> Snapshot {
     Snapshot {
         revision: 1,
-        catalog: Arc::new(flea::i18n::I18n::load(flea::i18n::Paths::default())),
+        catalog: Arc::new(flea::i18n::I18n::load(flea::i18n::Paths {
+            // The repo's own catalog, whatever language this machine is set to.
+            omarchy: "absent".into(),
+            language_file: "absent".into(),
+            catalogs: vec![concat!(env!("CARGO_MANIFEST_DIR"), "/../../i18n").into()],
+        })),
     }
 }
 

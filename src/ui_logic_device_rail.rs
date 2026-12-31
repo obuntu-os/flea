@@ -1,5 +1,6 @@
-//! Device, phone and unlock rules for the DEVICES rail, shared by every front end; no I/O here.
+//! Device, phone and unlock rules for the DEVICES rail, shared by every front end; no I/O here but `handset`'s one look.
 pub mod devices;
+pub mod handset;
 pub mod eject;
 pub mod encrypted;
 pub mod lsblk;

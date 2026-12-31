@@ -4,7 +4,7 @@ use super::lsblk::{
     bytes, children, device_path, has, is_true, mount_of, mountpoints, parse_hex, parse_nodes,
     raw_name, text,
 };
-use super::{DeviceOrigin, Group, Kind, RailEntry};
+use super::{handset, DeviceOrigin, Group, Kind, RailEntry};
 use crate::jsondoc::Json;
 
 /// The lsblk call whose columns every reader here expects.
@@ -18,6 +18,10 @@ pub const LSBLK_ARGV: &[&str] = &[
 
 /// One disk row for the disk carrying /, then a volume row per browsable volume; an unparsable body is no rows.
 pub fn parse_devices(body: &str, unmounted: bool) -> Vec<RailEntry> {
+    parse_devices_on(handset::here(), body, unmounted)
+}
+
+pub(super) fn parse_devices_on(handset: bool, body: &str, unmounted: bool) -> Vec<RailEntry> {
     let Some(nodes) = parse_nodes(body) else { return Vec::new() };
     let mut out = Vec::new();
     if let Some(system) = nodes.iter().find(|n| has(n, "name") && holds_root(n)) {
@@ -39,6 +43,9 @@ pub fn parse_devices(body: &str, unmounted: bool) -> Vec<RailEntry> {
         }
         let walk = Walk { unmounted, removable_disk: unpluggable(node), holder: "", origin: DeviceOrigin::Physical };
         collect_volumes(std::slice::from_ref(node), "", false, &mut out, &walk);
+    }
+    if handset {
+        out.retain(handset::offers);
     }
     dedupe(out)
 }
