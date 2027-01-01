@@ -126,6 +126,7 @@ pub mod trash_monitor;
 #[cfg(not(unix))]
 #[path = "platform/windows/trash_monitor.rs"]
 pub mod trash_monitor;
+pub mod trash_uri;
 #[cfg(unix)]
 pub mod udiskierule;
 #[cfg(not(unix))]

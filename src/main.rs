@@ -48,27 +48,15 @@ use crate::backend::proto::error_line;
 #[cfg(target_os = "linux")]
 use claims::{claim_picker, default_command, icons, release_both};
 #[cfg(target_os = "linux")]
+use paths::select_target;
+#[cfg(target_os = "linux")]
 use std::io::{IsTerminal, Write as _};
 #[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(target_os = "linux")]
-use std::path::PathBuf;
-#[cfg(target_os = "linux")]
 use std::process::exit;
 #[cfg(target_os = "linux")]
 pub(crate) use usage::usage;
-
-// A reveal names a file; the window opens on its parent with that entry selected.
-#[cfg(target_os = "linux")]
-fn select_target(raw: &str) -> Option<(PathBuf, PathBuf)> {
-    let path = if let Some(rest) = raw.strip_prefix("file://") {
-        paths::uri_path(rest)
-    } else {
-        flea::bytename::exact(raw)
-    };
-    let parent = path.parent()?.to_path_buf();
-    Some((parent, path))
-}
 
 // Only a flash picker invocation takes the verb: a bare flash is a path like any other, so a folder named flash still opens.
 #[cfg(target_os = "linux")]
@@ -303,7 +291,12 @@ fn main() {
     if help {
         usage::help();
     }
-    let start = start.map(|s| paths::commandline_path(&s));
+    if let Some(sel) = select_raw.as_deref()
+        && let Err(e) = flea::trash_uri::validate_select_uri(sel)
+    {
+        usage(&e);
+    }
+    let start = start.map(|s| paths::resolve_start(&s).unwrap_or_else(|e| usage(&e)));
     let select_raw = select_raw.map(|s| paths::commandline_path(&s));
 
     // Test-only: prints the resolved (parent, target) pair and exits, so a reveal is testable without a window.

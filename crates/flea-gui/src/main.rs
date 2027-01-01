@@ -55,6 +55,16 @@ fn startup_failed(locale: &Snapshot, key: &str, error: &str) -> ! {
     refusal::end(2);
 }
 
+fn validate_args(args: &Arguments) -> Result<(), String> {
+    if let Some(select) = args.select.as_deref() {
+        flea::trash_uri::validate_select_uri(select)?;
+    }
+    if let Some(path) = args.path.as_deref() {
+        flea::trash_uri::validate_startup_uri(path)?;
+    }
+    Ok(())
+}
+
 fn prepare_window(
     mut args: Arguments,
     unlock: Option<String>,
@@ -197,6 +207,10 @@ fn main() {
             startup_failed(&locale, error.key, &error.argument);
         }
     };
+    if let Err(error) = validate_args(&args) {
+        eprintln!("flea-gui: {error}");
+        refusal::end(2);
+    }
     let presenting = match std::thread::Builder::new()
         .name("flea-presentation-startup".into())
         .spawn(presentation::Service::prepare)
@@ -303,6 +317,7 @@ fn main() {
         });
     drop(server.take());
     window::glass_tag::stop();
+    flea_gui::g2::device_rail::view::teardown_rollbacks();
     flea_gui::g2::doc_preview::reap();
     flea_gui::g2::send_share::settle_stops();
     // A quit can end the event loop before any window drops, so the AirDrop CLI releases its leases here, within the bound.
@@ -312,7 +327,8 @@ fn main() {
 
 #[cfg(test)]
 mod backend_env_tests {
-    use super::opengl_backend_value;
+    use super::{opengl_backend_value, validate_args};
+    use flea_gui::window::startup::Arguments;
 
     #[test]
     fn opengl_backend_override_parses_opengl_and_gl_case_insensitively() {
@@ -321,6 +337,36 @@ mod backend_env_tests {
         }
         for no in [None, Some(""), Some("   "), Some("vulkan"), Some("metal")] {
             assert!(!opengl_backend_value(no), "{no:?}");
+        }
+    }
+
+    #[test]
+    fn direct_gui_args_refuse_trash_select_and_unsupported_uris() {
+        for words in [
+            vec!["--select", "trash:///"],
+            vec!["--select", "trash:///dir/item"],
+            vec!["--select", "file://remote/tmp/a"],
+            vec!["--select", "smb://host/share"],
+            vec!["trash:///foo"],
+            vec!["file://remote/tmp/a"],
+            vec!["smb://host/share"],
+            vec!["http://example.com"],
+        ] {
+            let args = Arguments::parse(words.iter().map(|s| (*s).to_string())).unwrap();
+            assert!(validate_args(&args).is_err(), "{words:?}");
+        }
+        for words in [
+            vec!["trash:///"],
+            vec!["TRASH://"],
+            vec!["file:///tmp/My%20Dir"],
+            vec!["file://localhost/tmp/a"],
+            vec!["--select", "file:///tmp/a/b"],
+            vec!["--select", "/tmp/a/b"],
+            vec!["foo:bar"],
+            vec!["./smb://host/share"],
+        ] {
+            let args = Arguments::parse(words.iter().map(|s| (*s).to_string())).unwrap();
+            assert_eq!(validate_args(&args), Ok(()), "{words:?}");
         }
     }
 }

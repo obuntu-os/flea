@@ -89,15 +89,10 @@ rustPlatform.buildRustPackage {
 
   src = lib.cleanSource ../..;
 
-  cargoLock = {
-    lockFile = ../../Cargo.lock;
-    outputHashes = {
-      # gpui-omarchy 5658efd29a29232e9c16e992c8375c6ed83fa6ef; a new pin needs a new hash, or Nix cannot build.
-      "gpui-0.3.0" = "sha256-FByppAIqLdyf5KJFZcBV3awTiJmwqpv3l0pqdacGw5A=";
-      # GPUI scheduler's async-task e91a66cfe9fbdbebe189d86a30d7957cececdc71.
-      "async-task-4.8.0" = "sha256-0ydnBuZmJE+C/WlVFCL3SRL4RN0VQETaqBQtXFNJW48=";
-    };
-  };
+  # gpui-omarchy 321145aaa68684ee1e325c166b65689c7717fede; a new pin needs a new hash, or Nix cannot build.
+  # Cargo.lock pins async-task 4.8.0 from both crates.io and the Veykril git fork; cargoHash vendors each source separately.
+  # Cargo.lock sha256 4bc814400fc439475bcd12a29ff6c7ab865a981460e9e3b6a208202eaa436191; recompute cargoHash whenever Cargo.lock changes.
+  cargoHash = "sha256-Z3xieDUzkcg1eB5DpNbolj+2TzLGB3Y/QgjdZDPXkVY=";
 
   cargoBuildFlags = [
     "--workspace"
@@ -191,7 +186,7 @@ rustPlatform.buildRustPackage {
     grep -qF "  \"version\": \"${version}\"," "$out/share/flea/shelf/manifest.json"
 
     substituteInPlace "$out/share/applications/com.thisisgm.flea.desktop" \
-      --replace-fail "Exec=flea --gui %f" "Exec=$out/bin/flea --gui %f"
+      --replace-fail "Exec=flea --gui %u" "Exec=$out/bin/flea --gui %u"
 
     install -Dm644 packaging/airdrop/flea-airdropd.service -t "$out/lib/systemd/system"
     install -Dm644 packaging/airdrop/com.thisisgm.flea.AirDrop.conf -t "$out/share/dbus-1/system.d"

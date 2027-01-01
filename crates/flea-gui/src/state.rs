@@ -209,10 +209,10 @@ impl Shell {
             sidebar: Default::default(),
             dual_blur: None,
         };
-        // Drains queued folder and settings writes under one bound, then closes each backend's stdin without killing or waiting on it.
+        // Drains queued folder and settings writes under one bound, completes pending unlock rollbacks, then closes each backend's stdin.
         shell._app_quit = Some(cx.on_app_quit(|shell, cx| {
-            shell.quit(cx);
-            std::future::ready(())
+            shell.quit_drain(cx);
+            async {}
         }));
         shell.subscribe_activation(window, cx);
         shell.start_pane_with(0, work.take(0), window, cx);
@@ -233,6 +233,9 @@ impl Shell {
         shell.start_plugins(window, cx);
         if let Some(device) = shell.launch.unlock.take() {
             shell.open_unlock_device(&device, window, cx);
+        }
+        if shell.launch.open_trash {
+            shell.open_startup_trash(window, cx);
         }
         shell
     }
